@@ -1,0 +1,33 @@
+# External reference projects & third-party repositories (avoid nested .git and unlicensed code)
+/layers/
+/mobile-vit-pynq/
+/Tiny_LeViT_Hardware_Accelerator-main/
+/ViT-FPGA-TPU-main/
+/mypaper/third_party/
+
+# Vivado / Vitis build artifacts, caches, checkpoints, and large generated logs
+/mypaper/build/
+/mypaper/.Xil/
+/mypaper/logs/
+/mypaper/mypaper.cache/
+/mypaper/mypaper.gen/
+/mypaper/mypaper.hw/
+/mypaper/mypaper.ip_user_files/
+/mypaper/mypaper.runs/
+/mypaper/mypaper.sim/
+*.dcp
+*.jou
+*.log
+*.xsa
+*.bit
+*.str
+*.pb
+*.wdb
+*.vcd
+*.backup.*
+
+# Python & OS temporary files
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
