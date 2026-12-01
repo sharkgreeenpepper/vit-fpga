@@ -25,6 +25,7 @@
 *.wdb
 *.vcd
 *.backup.*
+/mypaper/sim/*.hex
 
 # Python & OS temporary files
 __pycache__/
