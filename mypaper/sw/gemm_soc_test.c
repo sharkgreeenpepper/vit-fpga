@@ -126,11 +126,11 @@ done:
 
 int main(void)
 {
-    printf("=== Zynq-7035B gemm_soc Board Verification ===\r\n");
+    printf("=== Zynq-7035B gemm_soc_p64 Board Verification ===\r\n");
     if (verify_case(17,  33,   19, 16, 16, 16, "tail_17x33x19") != 0) return -1;
-    if (verify_case(1,  192, 1000,  1, 32, 32, "deit_cls_head") != 0) return -1;
-    if (verify_case(197, 64,  197, 32, 32, 32, "deit_attn_qk")  != 0) return -1;
-    if (verify_case(197, 197,  64, 32, 32, 32, "deit_attn_av")  != 0) return -1;
+    if (verify_case(1,  192, 1000,  1, 32, 64, "deit_cls_head") != 0) return -1;
+    if (verify_case(197, 64,  197, 32, 32, 64, "deit_attn_qk")  != 0) return -1;
+    if (verify_case(197, 197,  64, 32, 32, 64, "deit_attn_av")  != 0) return -1;
     printf("ALL_BOARD_TESTS_PASS\r\n");
     return 0;
 }
