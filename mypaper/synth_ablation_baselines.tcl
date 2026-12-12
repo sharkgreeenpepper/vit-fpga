@@ -3,7 +3,7 @@ set outdir [file join $root build synth_baselines]
 file mkdir $outdir
 
 proc run_ooc_synth {name top files generics outdir} {
- create_project -in_memory -part xc7z035fbg676-2
+ create_project -in_memory -part xc7z035ffg676-2
  foreach f $files { read_verilog $f }
  if {$generics ne ""} {
   synth_design -top $top -mode out_of_context -generic $generics

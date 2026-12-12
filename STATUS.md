@@ -4,6 +4,21 @@
 
 ---
 
+## [2026-12-12] 确认目标器件封装为 `xc7z035ffg676-2` 并完成脚本统一与 `gemm_soc_p64` 重建复核
+- **器件封装核实**：
+  - 实物确认目标开发板为 **ALINX AX7Z035B V2.0**（保留原装散热风扇未拆），依据官方手册第 6 页定为 `XC7Z035-2FFG676I`，经本机 Vivado 2025.2 `get_parts` / `report_property` 核验对应标准 1.0V `-2` 速度等级器件 **`xc7z035ffg676-2`**（与 `xc7z035fbg676-2` 拥有相同芯片内核资源与 `-2` 速度等级，差异在于封装引脚定义及封装延迟）。
+- **变更内容**：
+  - 将 `mypaper/` 及 `mypaper/hls/` 下全部 20 个构建/仿真/综合/HLS Tcl 脚本默认器件切换为 `xc7z035ffg676-2`（`build_gemm_soc_p64.tcl` 与 `build_gemm_soc.tcl` 保留 `-tclargs <part>` 覆盖能力），同步更新 `mypaper/sw/gemm_soc_test.c` 头部注释。
+  - 更新活文档：[README.md](README.md)、[TODO.md](TODO.md)、[STATUS.md](STATUS.md) 及 [mypaper/QUANT_AND_SOC_P64.md](mypaper/QUANT_AND_SOC_P64.md)（追加复核章节，完整保留历史 `fbg676` 数据记录）。
+  - 早期 GUI 归档工程（`mypaper.xpr`、`dma_system_export.tcl`、`dma_system` BD/XCI）与历史 M1–M4 / 方向 A 阶段报告保持 `xc7z035fbg676-2` 归档状态不变，严守实验证据边界。
+- **验证命令与实测结果**：
+  - `python -m unittest discover -s tests -v`（`vit_z7035/`）：**5/5 全部通过**（`2.294 s`）；`python deit_tiny_quant.py --export-hex ..\mypaper\sim` 正常导出 3 个 `.hex` 向量。
+  - `vivado -mode batch -nolog -nojournal -source test_gemm_axi_p64.tcl`（`xc7z035ffg676-2`）：`AXI_P64_DEIT_PASS`，38,809 个 INT32 输出 0-LSB 完全一致（`cycles=174236, load=62256, comp=53584, overlap=58052, bytesA=50432, bytesB=88256`）。
+  - `vivado -mode batch -nolog -nojournal -source build_gemm_soc_p64.tcl`（`xc7z035ffg676-2`）：`GEMM_SOC_P64_IMPL_DONE`，已生成 `build/gemm_soc_p64/gemm_soc_p64.xsa` 且 PS7 `PCW_PACKAGE_NAME=ffg676`；100 MHz 时序全收敛（LUT `12,276 (7.14%)`、LUTRAM `5,606`、FF `4,032 (1.17%)`、BRAM36 `0`、DSP `67 (7.44%)`、`WNS=+0.370 ns`、`WHS=+0.042 ns`、`WPWS=+4.232 ns`，0 Failing Endpoints，无向量估算总功耗 `1.884 W`，其中 PS7 `1.533 W`、PL 动态 `0.137 W`、Device Static `0.214 W`）。
+- **证据边界**：仍为仿真与 Vivado 综合/布局布线及无向量功耗估算结果，尚未生成最终上板 `.bit` 或完成实物板测。
+
+---
+
 ## [2026-12-02] 中文项目文档体系与 PR 协作规范建立（分支 `feat/quant-and-soc-p64`）
 - **变更内容**：
   - 将 [AGENTS.md](AGENTS.md) 更新为全中文规范，明确禁止直接向 `main` 推送、要求全部文档与 PR 简介以中文为主。

@@ -1,7 +1,8 @@
 /*
- * Bare-metal Vitis ARM Cortex-A9 driver & verification harness for gemm_soc.
- * Target hardware platform: build/gemm_soc/gemm_soc.xsa (S_AXI_CTRL @ 0x43C00000).
- * Ready to compile in Vitis once AX7Z035B board package is confirmed and bitstream generated.
+ * Bare-metal Vitis ARM Cortex-A9 driver & verification harness for gemm_soc_p64 / gemm_soc.
+ * Target hardware platform: build/gemm_soc_p64/gemm_soc_p64.xsa (S_AXI_CTRL @ 0x43C00000).
+ * Target board: ALINX AX7Z035B V2.0 (XC7Z035-2FFG676I / xc7z035ffg676-2 confirmed per manual).
+ * Ready to compile in Vitis once board DDR3/XDC presets and bitstream are finalized.
  */
 #include <stdint.h>
 #include <stdio.h>

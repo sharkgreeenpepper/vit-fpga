@@ -1,6 +1,6 @@
 set root [file dirname [file normalize [info script]]]
 set name gemm_tiled_sim
-create_project -force $name [file join $root build $name] -part xc7z035fbg676-2
+create_project -force $name [file join $root build $name] -part xc7z035ffg676-2
 add_files [file join $root rtl gemm_tiled_core.v]
 add_files -fileset sim_1 [file join $root sim tb_gemm_tiled.sv]
 set_property top tb_gemm_tiled [get_filesets sim_1]

@@ -1,6 +1,6 @@
 # Module-only implementation; no package pins or board programming.
 set root [file dirname [file normalize [info script]]]
-create_project -in_memory -part xc7z035fbg676-2
+create_project -in_memory -part xc7z035ffg676-2
 read_verilog [file join $root rtl axis_loopback.v]
 read_xdc [file join $root constraints loopback_ooc.xdc]
 synth_design -top axis_loopback -mode out_of_context

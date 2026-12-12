@@ -1,7 +1,7 @@
 set root [file dirname [file normalize [info script]]]
 foreach p {8 16 32 64} {
  set name psweep_sim_p${p}
- create_project -force $name [file join $root build $name] -part xc7z035fbg676-2
+ create_project -force $name [file join $root build $name] -part xc7z035ffg676-2
  add_files [file join $root rtl gemm_tiled_wide.v]
  add_files -fileset sim_1 [file join $root sim tb_p_sweep.sv]
  set_property top tb_p_sweep [get_filesets sim_1]

@@ -39,3 +39,17 @@
 \*注：`估算功耗` 为 Vivado `report_power` 无向量静态估算（PS7 均为 `1.533 W`，静态 `0.213–0.214 W`），不可替代真实板测功耗。
 
 - **结论**：将计算阵列从 `P=16` 扩大 4 倍至 `P=64` 并扩展片上输出瓦片宽度至 `TN=64` 后，**全系统仍保持 100 MHz 布局布线时序全收敛（0 Failing Endpoints）**，仅占用 XC7Z035 **7.14% LUT** 与 **7.44% DSP**；配套 Vitis 裸机测试程序 `sw/gemm_soc_test.c` 已同步更新为 `1×32×64` / `32×32×64` 分块配置。
+
+---
+
+## 四、[2026-12-12] 目标封装切换至 `xc7z035ffg676-2` 后的重建复核
+
+1. **封装核实依据**：实物核验目标开发板为 **ALINX AX7Z035B V2.0**（保留原装散热风扇未拆），以官方手册第 6 页标注型号 `XC7Z035-2FFG676I` 为准，在 Vivado 2025.2 中对应标准 1.0V `-2` 速度等级器件 **`xc7z035ffg676-2`**。经 Vivado `get_parts` / `report_property` 只读核验，`xc7z035ffg676-2` 与原 `xc7z035fbg676-2` 芯片内核资源（171,900 LUT、343,800 FF、500 BRAM36、900 DSP48E1）及 `-2` 速度文件完全一致，差异在于封装（`ffg676`）、引脚定义版本及封装延迟，以及 PS7 `PCW_PACKAGE_NAME=ffg676`。
+2. **XSim 协同仿真复核（`xc7z035ffg676-2`）**：执行 `test_gemm_axi_p64.tcl`，输出 `AXI_P64_DEIT_PASS M=197 K=64 N=197 T=32x32x64 P=64 elements=38809 cycles=174236 load=62256 comp=53584 overlap=58052 bytesA=50432 bytesB=88256`，38,809 个 INT32 输出与 Python 参考保持 **0-LSB 完全一致**。
+3. **`gemm_soc_p64` 全系统重建复核（`xc7z035ffg676-2`, 100 MHz）**：重新执行 `build_gemm_soc_p64.tcl` 完成 Block Design 构建、综合、布局布线并导出 `build/gemm_soc_p64/gemm_soc_p64.xsa`（已确认生成 BD 与 PS7 `.xci` 中 `PCW_PACKAGE_NAME=ffg676`、`C_PACKAGE_NAME=ffg676`、`device=xc7z035ffg676-2`）：
+
+| 全系统配置 (`xc7z035ffg676-2`, 100 MHz) | Slice LUTs (占比) | LUTRAM | Slice FF (占比) | BRAM36 | DSP48E1 (占比) | Setup WNS | Hold WHS | 估算总功耗* | PL 动态功耗* |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gemm_soc_p64` (`P=64, 32×32×64`)** | **12,276 (7.14%)** | **5,606** | **4,032 (1.17%)** | **0 (0.00%)** | **67 (7.44%)** | **+0.370 ns** | **+0.042 ns** | **1.884 W** | **0.137 W** |
+
+\*注：Setup / Hold / Pulse Width（WPWS = `+4.232 ns`）Failing Endpoints 均为 **0**（`All user specified timing constraints are met`）；估算总功耗为 Vivado `report_power` 无向量静态估算（PS7 `1.533 W`、PL 动态 `0.137 W`、Device Static `0.214 W`），仍为工具仿真与综合布局布线结果，尚未包含 AX7Z035B 官方板级 DDR3/XDC 引脚约束，也未生成最终上板 `.bit` 或完成实物板测。

@@ -1,6 +1,6 @@
 set root [file dirname [file normalize [info script]]]
 set name gemm_axi_sim
-create_project -force $name [file join $root build $name] -part xc7z035fbg676-2
+create_project -force $name [file join $root build $name] -part xc7z035ffg676-2
 add_files [list [file join $root rtl gemm_tiled_wide.v] [file join $root rtl gemm_axi_wrapper.v]]
 add_files -fileset sim_1 [file join $root sim tb_gemm_axi.sv]
 set_property top tb_gemm_axi [get_filesets sim_1]
