@@ -4,6 +4,19 @@
 
 ---
 
+## [2026-12-13] AXI4 突发与写合并优化、12 层裸机运行时、`P=128`/大瓦片评估与 `vit_soc_v2` 全系统集成（分支 `feat/burst-bram-p128-and-e2e-runtime`）
+- **选项 1：AXI4 突发缓存 + 写合并 & 12 层裸机软件栈**：
+  - 新增 `mypaper/rtl/gemm_axi_burst_wrapper.v`（64B `ARLEN=7` 读行缓存预取 + 双 INT32 64-bit `WSTRB=8'hFF` 写合并 + 最多 16 个在途 `BRESP`，寄存器接口与 `0x43C00000` 完全兼容）及 `mypaper/sim/tb_gemm_axi_burst.sv`、`mypaper/test_gemm_axi_burst.tcl`。
+  - XSim 协同仿真输出 `AXI_BURST_ALL_PASS`：边界用例 `unaligned_64B_cross (17×33×19, T=16×16×16)` 周期 `2,093`（对比基线 `2,669`，**1.28×**，`AR=110, AW=179`）；真实量化向量 `deit_b0_qk (197×64×197, T=32×32×64)` 周期由基线 `gemm_axi_wrapper` 的 `174,236` 降至 **`98,167`（1.77× 加速）**，`AW` 次数由 `38,809` 合并降至 `19,797`（`AR=4,719`），全部 `38,809` 个 INT32 输出 **0-LSB 完全一致**。
+  - 新增 12 层 DeiT-Tiny 权重打包器 `vit_z7035/export_vit_runtime.py`、测试 `vit_z7035/tests/test_runtime_export.py`（`python -m unittest discover -s tests -v` **10/10 通过**，`6.191 s`）与自动生成头文件 `mypaper/sw/vit_model_layout.h`（打包 `5,994,624` bytes / `5.99 MB`、202 个 64B 对齐张量，`.gitignore` 已排除 `*.bin`）。
+  - 新增完整 12 层裸机 C 运行时 `mypaper/sw/vit_deit_runtime.h` 与 `mypaper/sw/vit_deit_runtime.c`（编排 110 次 GEMM + 73 次 SFU + 残差与 Requantize）；已通过 `microblazeel-xilinx-linux-gnu-gcc.exe -fsyntax-only -Wall -Wextra -DVIT_SYNTAX_CHECK` 语法与类型检查（0 错误、0 警告，未包含 Zynq ARM ELF 链接）。
+- **选项 2：Roofline 扩展、OOC 布局布线对比与 `vit_soc_v2` 全系统实现（`xc7z035ffg676-2`, 100 MHz）**：
+  - 扩展 `vit_z7035/pareto_roofline.py`：`64×32×64 (P=64)` 将 DeiT-Tiny 片外 GEMM 读流量由 `64.81 MB` 降至 `45.70 MB`（减少 **29.5%**），`BW=2` 周期降至 `30,190,251`（`3.31 FPS`）；`32×32×128 (P=128)` 流量 `56.95 MB`，`BW=8` 峰值 `19,356,771` 周期（`5.17 FPS, 12.95 GOPS`）。
+  - 新增 `mypaper/impl_scale_opt.tcl` OOC 实测：`p64_t64x32x64`（`64×32×64, P=64`）占用 `15,791 (9.19%)` LUT、`3,795 (1.10%)` FF、`0` BRAM36、`66 (7.33%)` DSP，`WNS=+0.259 ns`、`WHS=+0.052 ns`（0 违例）、无向量功耗 `0.393 W`；`p128_t32x32x128`（`32×32×128, P=128`）占用 `21,763 (12.66%)` LUT、`5,160 (1.50%)` FF、`0` BRAM36、`130 (14.44%)` DSP，`WNS=+0.308 ns`、`WHS=+0.051 ns`（0 违例）、无向量功耗 `0.547 W`。
+  - 新增 `mypaper/build_vit_soc_v2.tcl`：将 PS7 + `gemm_axi_burst_wrapper`（`64×32×64, P=64` @ `HP0`）+ `sfu_axi_wrapper`（`MAX_LEN=256` @ `HP1`）集成收敛于 100 MHz，导出 `build/vit_soc_v2/vit_soc_v2.xsa`（`252,410` bytes）。全系统资源与时序：`20,437 (11.89%)` LUT（LUTMem `10,502`）、`8,193 (2.38%)` FF、`0.5 (0.10%)` BRAM36、`74 (8.22%)` DSP、`WNS=+0.244 ns`、`WHS=+0.053 ns`、`WPWS=+4.232 ns`（0 Failing Endpoints / `109,040`），无向量总功耗 `1.908 W`（PS7 `1.537 W`、PL 动态 `0.157 W`、Device Static `0.214 W`）。详见归档报告 `mypaper/VIT_SOC_V2_OPT.md`。
+
+---
+
 ## [2026-12-12] 定点硬件 SFU、真实 DeiT-Tiny 权重适配与 `vit_soc_p64` 全系统集成（分支 `feat/sfu-and-real-weights`）
 - **真实权重与 ImageNet-1k 评测管线**：
   - 新增 `vit_z7035/convert_deit_weights.py` 与 `vit_z7035/eval_imagenet.py`，更新 `vit_z7035/deit_tiny_quant.py`（精确 `erf` GELU、全 12 层激活范围统计、`twin_int8_hw_sfu` 模式）与 `.gitignore`（排除权重与数据集大文件）。

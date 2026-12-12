@@ -15,12 +15,12 @@
 ## P1：近期工程深化任务
 - [x] **非线性算子定点硬件化（SFU）**：
   - 已完成定点 `GELU` / `Softmax` / `LayerNorm` Python 黄金模型（`sfu_fixed.py`）及纯 Verilog-2001 RTL（`sfu_gelu.v`、`sfu_softmax.v`、`sfu_layernorm.v`、`sfu_unit.v`、`sfu_axi_wrapper.v`），XSim 通过 22.8 万余真实 DeiT-Tiny Block-0 元素的 0-LSB 校验，并完成 `vit_soc_p64 (PS7 + GEMM P=64 + SFU)` 100 MHz 全系统布局布线。
-- [ ] **进一步探索 `P=128` 或 BRAM 大瓦片配置（视时序与带宽而定）**：
-  - 当前 `gemm_soc_p64` 仅占用 7.14% LUT、7.44% DSP、0% BRAM36；评估 `MAX_TM=64, MAX_TK=64, MAX_TN=64`（映射至片上 BRAM36）进一步将片外流量从 `64.8 MB` 压低至 `45.7 MB` 的收益与时序收敛情况。
-- [ ] **多 AXI HP 口并发访存优化**：
-  - 评估在 `gemm_soc_p64` 中拆分 A 读、B 读/C 写到 PS7 `S_AXI_HP0` + `S_AXI_HP1` 双 64-bit 端口，或在突发长度上升级为多 beat 连续行突发（减少单次 AR 握手开销）。
+- [x] **进一步探索 `P=128` 与 `64×32×64` 大瓦片配置（已完成 Pareto 与 OOC 实测）**：
+  - 已完成 `pareto_roofline.py`、`impl_scale_opt.tcl` OOC 实测（`p64_t64x32x64`：`WNS=+0.259 ns`, `15,791 LUT`, `66 DSP`, `45.70 MB` 读流量；`p128_t32x32x128`：`WNS=+0.308 ns`, `21,763 LUT`, `130 DSP`），并已将 **`64×32×64 (P=64)` + `gemm_axi_burst_wrapper`** 合入 `vit_soc_v2` 全系统布局布线。
+- [x] **AXI4-Full 突发传输与写合并优化（已完成 `gemm_axi_burst_wrapper` 与 `vit_soc_v2` 集成）**：
+  - 已实现 `gemm_axi_burst_wrapper.v`（64B `ARLEN=7` 读缓存 + 双 INT32 写合并 + 16 在途 `BRESP`），XSim `deit_b0_qk` 单算子获得 **1.77× 加速**（`174,236 -> 98,167` 周期），`vit_soc_v2` 全系统 100 MHz 收敛并导出 `vit_soc_v2.xsa`。（可选后续：若实板需要更高理论带宽，可进一步将 `gemm_0` 的 A/B 读拆分为双 HP 口或接入 `P=128`。）
 - [ ] **实物上板闭环验证（方向 C，需硬件就绪后执行）**：
-  - 生成对应封装的 `.bit` 文件，在 Vitis 导入 `gemm_soc_p64.xsa` 编译运行 `sw/gemm_soc_test.c`，采集 Zynq-7035B 真实板上推理延迟（FPS）、带宽与功耗计实测功率（GOPS/W），并加入 CPU/GPU 基线横向对比。
+  - 结合 AX7Z035B V2.0 引脚/DDR3 预设约束为 `vit_soc_v2` 生成 `.bit`，在 Vitis 导入 `build/vit_soc_v2/vit_soc_v2.xsa` 并编译链接 `sw/vit_deit_runtime.c`（加载 `deit_tiny_weights.bin` 至 DDR），采集 12 层 DeiT-Tiny 真实板上延迟（FPS）、HP 口实测带宽与整板实测功耗（GOPS/W），并加入 CPU/GPU 基线横向对比。
 
 ---
 

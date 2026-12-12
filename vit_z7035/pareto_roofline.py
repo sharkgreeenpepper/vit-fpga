@@ -21,17 +21,18 @@ def full_model_stats(tm, tk, tn, p, bw, lat, double_buffer=True):
 
 
 def run_roofline_sweep():
-    print("=== 1. Roofline Sweep: P in {8, 16, 32, 64} x BW in {2, 4, 8} B/clk (Tile 32x32x64, LAT=4 except BW=8 LAT=1) ===")
-    print(f"{'P':>3} {'BW':>4} {'LAT':>3} {'TotalCycles':>13} {'FPS@100M':>9} {'GOPS@100M':>10} {'Load/Comp':>10} {'Regime':<14} {'Bus(MB)':>8}")
+    print("=== 1. Roofline Sweep: P in {8, 16, 32, 64, 128} x BW in {2, 4, 8} B/clk (Tile 32x32x64 / 32x32x128 for P=128, LAT=4 except BW=8 LAT=1) ===")
+    print(f"{'P':>3} {'Tile':>10} {'BW':>4} {'LAT':>3} {'TotalCycles':>13} {'FPS@100M':>9} {'GOPS@100M':>10} {'Load/Comp':>10} {'Regime':<14} {'Bus(MB)':>8}")
     total_ops = sum(op.total_macs for op in DEIT_TINY_GEMMS) * 2
-    for p in [8, 16, 32, 64]:
+    for p, tm, tk, tn in [(8,32,32,64), (16,32,32,64), (32,32,32,64), (64,32,32,64), (64,64,32,64), (128,32,32,128)]:
         for bw, lat in [(2.0, 4), (4.0, 4), (8.0, 1)]:
-            cyc, bus, comp, load = full_model_stats(32, 32, 64, p, bw, lat, True)
+            cyc, bus, comp, load = full_model_stats(tm, tk, tn, p, bw, lat, True)
             fps = 1e8 / cyc
             gops = total_ops / (cyc * 1e-8) / 1e9
             ratio = load / comp
             regime = "Memory-Bound" if ratio > 1.0 else "Compute-Bound"
-            print(f"{p:>3} {bw:>4.0f} {lat:>3} {cyc:>13,} {fps:>9.2f} {gops:>10.2f} {ratio:>9.2f}x {regime:<14} {bus/1e6:>8.2f}")
+            tstr = f"{tm}x{tk}x{tn}"
+            print(f"{p:>3} {tstr:>10} {bw:>4.0f} {lat:>3} {cyc:>13,} {fps:>9.2f} {gops:>10.2f} {ratio:>9.2f}x {regime:<14} {bus/1e6:>8.2f}")
     print()
 
 
