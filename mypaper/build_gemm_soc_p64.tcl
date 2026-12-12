@@ -1,7 +1,7 @@
 # Clean, reproducible PS7 + P=64 gemm_axi_wrapper SoC build (BD -> Synth -> Impl -> XSA)
-# Uses current project part xc7z035fbg676-2 (override via -tclargs <part> once board package is confirmed).
+# Default target part: ALINX AX7Z035B V2.0 (XC7Z035-2FFG676I -> xc7z035ffg676-2; override via -tclargs <part>).
 set root [file dirname [file normalize [info script]]]
-set part "xc7z035fbg676-2"
+set part "xc7z035ffg676-2"
 if {$argc > 0} { set part [lindex $argv 0] }
 
 set proj_dir [file join $root build gemm_soc_p64]

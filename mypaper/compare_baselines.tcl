@@ -4,7 +4,7 @@ if {[llength $argv]} {set specs [list [lindex $specs [lindex $argv 0]]]}
 foreach spec $specs {
  lassign $spec m k n p
  set name hg_m${m}_k${k}_n${n}_p${p}
- create_project -force compare_$name [file join $root build compare_$name] -part xc7z035fbg676-2
+ create_project -force compare_$name [file join $root build compare_$name] -part xc7z035ffg676-2
  add_files [glob [file join $root build $name solution syn verilog *.v]]
  add_files [file join $root rtl matmul_serial.v]
  add_files -fileset sim_1 [file join $root sim tb_compare.sv]

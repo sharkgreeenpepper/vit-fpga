@@ -10,7 +10,7 @@ set_property xsim.simulate.runtime 60us [get_filesets sim_1]
 launch_simulation
 close_sim
 if {[llength $argv] && [lindex $argv 0] eq "synth"} {
- synth_design -top axis_loopback -part xc7z035fbg676-2 -mode out_of_context
+ synth_design -top axis_loopback -part xc7z035ffg676-2 -mode out_of_context
  create_clock -period 10 [get_ports clk]
  report_utilization -file [file join $root utilization.rpt]
  report_timing_summary -file [file join $root timing_synth.rpt]

@@ -5,10 +5,10 @@
 ---
 
 ## P0：阻塞项与需要补充的外部条件
-- [ ] **核实开发板芯片实际封装**：确认手头 AX7Z035B 开发板芯片丝印是否为 `XC7Z035-2FFG676I`（对应 Vivado part `xc7z035ffg676-2`），目前脚本暂按既有工程 `xc7z035fbg676-2` 构建（已预留 `-tclargs <part>` 一键切换）。
-- [ ] **获取板卡官方引脚/DDR3 预设约束**：核实是否有正点原子/米联客/黑金原厂 AX7Z035B Vivado 工程预设与 XDC 引脚约束，避免生成上板 `.bit` 时因 DDR 时序参数偏差导致内存不稳定。
+- [x] **核实开发板芯片实际封装**：实物确认板卡为 **ALINX AX7Z035B V2.0**（保留散热风扇未拆），以官方手册第 6 页 `XC7Z035-2FFG676I` 为准，对应 Vivado part `xc7z035ffg676-2`；全部 20 个构建/仿真脚本已统一切换为 `xc7z035ffg676-2` 并完成 `gemm_soc_p64` 重建复核（仍保留 `-tclargs <part>` 一键覆盖能力）。
+- [ ] **获取板卡官方引脚/DDR3 预设约束**：核实是否有 ALINX（黑金）原厂 AX7Z035B V2.0 Vivado 工程预设与 XDC 引脚约束，避免生成上板 `.bit` 时因 DDR 时序参数偏差导致内存不稳定。
 - [ ] **接入 DeiT-Tiny 真实预训练权重与 ImageNet-1k 验证集**：将官方权重转为 `.npz` 并通过 `python deit_tiny_quant.py --weights ...` 实测 FP32 vs Uniform INT8 vs Twin-Uniform INT8 的真实 Top-1/Top-5 准确率。
-- [ ] **审阅并合并当前 PR**：合并 `feat/quant-and-soc-p64 -> main`，并可在 GitHub 仓库 `Settings -> Branches` 中为 `main` 开启分支保护（强制要求 PR 合入）。
+- [x] **审阅并合并当前 PR**：PR #1（`feat/quant-and-soc-p64 -> main`，`cdd3ce2`）已合并完成（后续可在 GitHub 仓库 `Settings -> Branches` 按需为 `main` 开启分支保护）。
 
 ---
 

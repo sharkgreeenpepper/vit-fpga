@@ -10,7 +10,7 @@ foreach spec {{4 8 4 1} {4 8 4 2} {4 8 4 4} {8 16 8 2}} {
  add_files -tb [file join $root hls hg_matmul.cpp] -cflags $flags
  add_files -tb [file join $root hls hg_matmul_tb.cpp] -cflags $flags
  open_solution -reset solution -flow_target vivado
- set_part xc7z035fbg676-2
+ set_part xc7z035ffg676-2
  create_clock -period 10
  csim_design
  csynth_design

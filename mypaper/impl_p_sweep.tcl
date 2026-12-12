@@ -5,7 +5,7 @@ set outdir [file join $root build impl_p_sweep]
 file mkdir $outdir
 
 foreach p {8 16 32 64} {
- create_project -in_memory -part xc7z035fbg676-2
+ create_project -in_memory -part xc7z035ffg676-2
  read_verilog [file join $root rtl gemm_tiled_wide.v]
  synth_design -top gemm_tiled_wide -mode out_of_context -generic "MAX_TM=32 MAX_TK=32 MAX_TN=64 P=$p BEAT_BYTES=8"
  create_clock -period 10.0 [get_ports clk]

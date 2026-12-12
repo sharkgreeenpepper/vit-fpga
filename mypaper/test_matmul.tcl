@@ -1,5 +1,5 @@
 set root [file dirname [file normalize [info script]]]
-create_project -force matmul_sim [file join $root build matmul_sim] -part xc7z035fbg676-2
+create_project -force matmul_sim [file join $root build matmul_sim] -part xc7z035ffg676-2
 set_property target_simulator XSim [current_project]
 if {[file exists [file join $root rtl matmul_serial.v]]} {add_files [file join $root rtl matmul_serial.v]}
 add_files -fileset sim_1 [file join $root sim tb_matmul.sv]
