@@ -7,14 +7,14 @@
 ## P0：阻塞项与需要补充的外部条件
 - [x] **核实开发板芯片实际封装**：实物确认板卡为 **ALINX AX7Z035B V2.0**（保留散热风扇未拆），以官方手册第 6 页 `XC7Z035-2FFG676I` 为准，对应 Vivado part `xc7z035ffg676-2`；全部 20 个构建/仿真脚本已统一切换为 `xc7z035ffg676-2` 并完成 `gemm_soc_p64` 重建复核（仍保留 `-tclargs <part>` 一键覆盖能力）。
 - [ ] **获取板卡官方引脚/DDR3 预设约束**：核实是否有 ALINX（黑金）原厂 AX7Z035B V2.0 Vivado 工程预设与 XDC 引脚约束，避免生成上板 `.bit` 时因 DDR 时序参数偏差导致内存不稳定。
-- [ ] **接入 DeiT-Tiny 真实预训练权重与 ImageNet-1k 验证集**：将官方权重转为 `.npz` 并通过 `python deit_tiny_quant.py --weights ...` 实测 FP32 vs Uniform INT8 vs Twin-Uniform INT8 的真实 Top-1/Top-5 准确率。
+- [ ] **接入 ImageNet-1k 验证集跑通全量 Top-1/Top-5 实测**：官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换（`convert_deit_weights.py`）与评测脚本（`eval_imagenet.py`）已就绪并完成 `--self-test` 等价校验；待获取 ImageNet-1k 验证集后运行 `python eval_imagenet.py --data-dir <val_dir>` 采集 FP32 vs Uniform INT8 vs Twin-Uniform INT8 vs Twin-Uniform+HW-SFU 真实准确率。
 - [x] **审阅并合并当前 PR**：PR #1（`feat/quant-and-soc-p64 -> main`，`cdd3ce2`）已合并完成（后续可在 GitHub 仓库 `Settings -> Branches` 按需为 `main` 开启分支保护）。
 
 ---
 
 ## P1：近期工程深化任务
-- [ ] **非线性算子定点硬件化（SFU）**：
-  - 设计流水化定点 Softmax（结合范围压缩与查找表/移位）、GELU（低阶分段多项式）与 LayerNorm RTL 模块，降低 PS/PL 频繁切换与纯软件非线性计算延迟，并与 `deit_tiny_quant.py` 逐层对齐误差。
+- [x] **非线性算子定点硬件化（SFU）**：
+  - 已完成定点 `GELU` / `Softmax` / `LayerNorm` Python 黄金模型（`sfu_fixed.py`）及纯 Verilog-2001 RTL（`sfu_gelu.v`、`sfu_softmax.v`、`sfu_layernorm.v`、`sfu_unit.v`、`sfu_axi_wrapper.v`），XSim 通过 22.8 万余真实 DeiT-Tiny Block-0 元素的 0-LSB 校验，并完成 `vit_soc_p64 (PS7 + GEMM P=64 + SFU)` 100 MHz 全系统布局布线。
 - [ ] **进一步探索 `P=128` 或 BRAM 大瓦片配置（视时序与带宽而定）**：
   - 当前 `gemm_soc_p64` 仅占用 7.14% LUT、7.44% DSP、0% BRAM36；评估 `MAX_TM=64, MAX_TK=64, MAX_TN=64`（映射至片上 BRAM36）进一步将片外流量从 `64.8 MB` 压低至 `45.7 MB` 的收益与时序收敛情况。
 - [ ] **多 AXI HP 口并发访存优化**：

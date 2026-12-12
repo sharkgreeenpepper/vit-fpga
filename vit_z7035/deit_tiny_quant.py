@@ -15,11 +15,20 @@ import argparse
 import os
 from typing import Dict, Optional, Tuple
 import numpy as np
+from scipy.special import erf
 from baseline import tiled_matmul
+from sfu_fixed import (
+    float_to_q78,
+    q78_to_float,
+    sfu_gelu_q78,
+    sfu_layernorm_q78,
+    sfu_softmax_q78_to_uq015,
+    uq015_to_float,
+)
 
 
 def gelu_fp32(x: np.ndarray) -> np.ndarray:
-    return 0.5 * x * (1.0 + np.tanh(np.sqrt(2.0 / np.pi) * (x + 0.044715 * (x ** 3))))
+    return 0.5 * x * (1.0 + erf(x / np.sqrt(2.0)))
 
 
 def softmax_fp32(x: np.ndarray, axis: int = -1) -> np.ndarray:
@@ -140,9 +149,9 @@ def init_deit_tiny_weights(seed: int = 2026) -> Dict[str, np.ndarray]:
 def forward_deit_tiny(img_patches: np.ndarray, weights: Dict[str, np.ndarray],
                       mode: str = "fp32", capture_b0_qk: bool = False):
     """Run full 12-layer DeiT-Tiny inference.
-    mode: 'fp32' | 'uniform_int8' | 'twin_int8'
+    mode: 'fp32' | 'uniform_int8' | 'twin_int8' | 'twin_int8_hw_sfu'
     """
-    assert mode in ("fp32", "uniform_int8", "twin_int8")
+    assert mode in ("fp32", "uniform_int8", "twin_int8", "twin_int8_hw_sfu")
     captured = {}
 
     def run_gemm(a, b, per_col_b=True, verify_tiled=False, key=None):
@@ -159,12 +168,21 @@ def forward_deit_tiny(img_patches: np.ndarray, weights: Dict[str, np.ndarray],
     x = run_gemm(img_patches, weights["patch_w"], verify_tiled=(mode != "fp32")) + weights["patch_b"]
     x = np.vstack([weights["cls_token"], x]) + weights["pos_embed"]  # (197, 192)
 
+    ln_sqnrs = []
     softmax_sqnrs = []
     gelu_sqnrs = []
 
+    def run_ln(inp, g, b):
+        ref = layernorm_fp32(inp, g, b)
+        if mode == "twin_int8_hw_sfu":
+            out = q78_to_float(sfu_layernorm_q78(float_to_q78(inp), float_to_q78(g), float_to_q78(b)))
+            ln_sqnrs.append(sqnr_db(ref, out))
+            return out
+        return ref
+
     for l in range(12):
         p = f"b{l}."
-        xn = layernorm_fp32(x, weights[p + "n1_g"], weights[p + "n1_b"])
+        xn = run_ln(x, weights[p + "n1_g"], weights[p + "n1_b"])
         qkv = run_gemm(xn, weights[p + "qkv_w"]) + weights[p + "qkv_b"]
         q = qkv[:, 0:192].reshape(197, 3, 64)
         k = qkv[:, 192:384].reshape(197, 3, 64)
@@ -188,13 +206,18 @@ def forward_deit_tiny(img_patches: np.ndarray, weights: Dict[str, np.ndarray],
                 probs_q, _ = quant_twin_softmax_dequant(probs)
                 softmax_sqnrs.append(sqnr_db(probs, probs_q))
                 probs = probs_q
+            elif mode == "twin_int8_hw_sfu":
+                probs_hw = uq015_to_float(sfu_softmax_q78_to_uq015(float_to_q78(scores)))
+                probs_q, _ = quant_twin_softmax_dequant(probs_hw)
+                softmax_sqnrs.append(sqnr_db(probs, probs_q))
+                probs = probs_q
             attn_h = run_gemm(probs, vh, per_col_b=False)
             attn_out_heads.append(attn_h)
 
         attn_cat = np.hstack(attn_out_heads)
         x = x + run_gemm(attn_cat, weights[p + "proj_w"]) + weights[p + "proj_b"]
 
-        xn2 = layernorm_fp32(x, weights[p + "n2_g"], weights[p + "n2_b"])
+        xn2 = run_ln(x, weights[p + "n2_g"], weights[p + "n2_b"])
         h1 = run_gemm(xn2, weights[p + "fc1_w"]) + weights[p + "fc1_b"]
         g1 = gelu_fp32(h1)
         if mode == "uniform_int8":
@@ -206,17 +229,69 @@ def forward_deit_tiny(img_patches: np.ndarray, weights: Dict[str, np.ndarray],
             g1_q = quant_twin_gelu_dequant(g1)
             gelu_sqnrs.append(sqnr_db(g1, g1_q))
             g1 = g1_q
+        elif mode == "twin_int8_hw_sfu":
+            g1_hw = q78_to_float(sfu_gelu_q78(float_to_q78(h1)))
+            g1_q = quant_twin_gelu_dequant(g1_hw)
+            gelu_sqnrs.append(sqnr_db(g1, g1_q))
+            g1 = g1_q
         x = x + run_gemm(g1, weights[p + "fc2_w"]) + weights[p + "fc2_b"]
 
-    x_norm = layernorm_fp32(x, weights["norm_g"], weights["norm_b"])
+    x_norm = run_ln(x, weights["norm_g"], weights["norm_b"])
     cls_tok = x_norm[0:1, :]
     logits = run_gemm(cls_tok, weights["head_w"], verify_tiled=(mode != "fp32")) + weights["head_b"]
     stats = {
+        "layernorm_sqnr_mean": float(np.mean(ln_sqnrs)) if ln_sqnrs else None,
         "softmax_sqnr_mean": float(np.mean(softmax_sqnrs)) if softmax_sqnrs else None,
         "gelu_sqnr_mean": float(np.mean(gelu_sqnrs)) if gelu_sqnrs else None,
         "captured": captured,
     }
     return logits, stats
+
+
+def profile_activations(img_patches: np.ndarray, weights: Dict[str, np.ndarray]) -> Dict[str, Dict[str, float]]:
+    """Profile FP32 activation ranges entering LayerNorm, Softmax, and GELU across all 12 blocks."""
+    buckets = {"layernorm_in": [], "softmax_in": [], "gelu_in": []}
+
+    x = img_patches @ weights["patch_w"] + weights["patch_b"]
+    x = np.vstack([weights["cls_token"], x]) + weights["pos_embed"]
+
+    for l in range(12):
+        p = f"b{l}."
+        buckets["layernorm_in"].append(x)
+        xn = layernorm_fp32(x, weights[p + "n1_g"], weights[p + "n1_b"])
+        qkv = xn @ weights[p + "qkv_w"] + weights[p + "qkv_b"]
+        q = qkv[:, 0:192].reshape(197, 3, 64)
+        k = qkv[:, 192:384].reshape(197, 3, 64)
+        v = qkv[:, 384:576].reshape(197, 3, 64)
+
+        attn_out_heads = []
+        for h in range(3):
+            scores = (q[:, h, :] @ k[:, h, :].T) * (64.0 ** -0.5)
+            buckets["softmax_in"].append(scores)
+            probs = softmax_fp32(scores, axis=-1)
+            attn_out_heads.append(probs @ v[:, h, :])
+
+        attn_cat = np.hstack(attn_out_heads)
+        x = x + attn_cat @ weights[p + "proj_w"] + weights[p + "proj_b"]
+
+        buckets["layernorm_in"].append(x)
+        xn2 = layernorm_fp32(x, weights[p + "n2_g"], weights[p + "n2_b"])
+        h1 = xn2 @ weights[p + "fc1_w"] + weights[p + "fc1_b"]
+        buckets["gelu_in"].append(h1)
+        g1 = gelu_fp32(h1)
+        x = x + g1 @ weights[p + "fc2_w"] + weights[p + "fc2_b"]
+
+    buckets["layernorm_in"].append(x)
+    summary: Dict[str, Dict[str, float]] = {}
+    for name, arrs in buckets.items():
+        flat = np.concatenate([a.ravel() for a in arrs]).astype(np.float64)
+        summary[name] = {
+            "min": float(np.min(flat)),
+            "max": float(np.max(flat)),
+            "absmax": float(np.max(np.abs(flat))),
+            "p999_abs": float(np.percentile(np.abs(flat), 99.9)),
+        }
+    return summary
 
 
 def export_hex_vectors(captured: Dict[str, np.ndarray], out_dir: str) -> None:
@@ -240,6 +315,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--weights", type=str, default=None, help="Optional .npz pretrained DeiT-Tiny weights")
     ap.add_argument("--export-hex", type=str, default=None, help="Directory to export b0_h0_qk INT8/INT32 hex")
+    ap.add_argument("--profile-ranges", action="store_true", help="Print activation dynamic ranges for SFU sizing")
     args = ap.parse_args()
 
     weights = dict(np.load(args.weights)) if args.weights else init_deit_tiny_weights(2026)
@@ -256,6 +332,12 @@ def main():
     print(f"  Twin-Uniform INT8: Logits SQNR={sqnr_db(logits_fp, logits_twin):.2f} dB | CosSim={cosine_sim(logits_fp, logits_twin):.6f} | MaxAbsErr={np.max(np.abs(logits_fp-logits_twin)):.5f}")
     print(f"                     Post-Softmax SQNR={st_twin['softmax_sqnr_mean']:.2f} dB | Post-GELU SQNR={st_twin['gelu_sqnr_mean']:.2f} dB")
     print(f"  Top-1 agreement vs FP32 (synthetic/loaded weights): Uniform={int(np.argmax(logits_uni)==np.argmax(logits_fp))}, Twin={int(np.argmax(logits_twin)==np.argmax(logits_fp))}")
+
+    if args.profile_ranges:
+        prof = profile_activations(img_patches, weights)
+        print("=== Activation Range Profile (All 12 Blocks) ===")
+        for k, s in prof.items():
+            print(f"  {k:<14}: min={s['min']:.4f} max={s['max']:.4f} absmax={s['absmax']:.4f} p99.9={s['p999_abs']:.4f}")
 
     if args.export_hex:
         export_hex_vectors(st_twin["captured"], args.export_hex)

@@ -4,6 +4,20 @@
 
 ---
 
+## [2026-12-12] 定点硬件 SFU、真实 DeiT-Tiny 权重适配与 `vit_soc_p64` 全系统集成（分支 `feat/sfu-and-real-weights`）
+- **真实权重与 ImageNet-1k 评测管线**：
+  - 新增 `vit_z7035/convert_deit_weights.py` 与 `vit_z7035/eval_imagenet.py`，更新 `vit_z7035/deit_tiny_quant.py`（精确 `erf` GELU、全 12 层激活范围统计、`twin_int8_hw_sfu` 模式）与 `.gitignore`（排除权重与数据集大文件）。
+  - 下载并转换官方 `timm/deit_tiny_patch16_224.fb_in1k` 权重（`deit_tiny_fb_in1k.npz`），PyTorch↔NumPy FP32 前向等价误差 `3.325e-06`（`cos_sim=1.00000000`）；实测 12 层激活上限 `layernorm_in=19.09`、`softmax_in=25.99`、`gelu_in=11.79`，验证 `Q7.8`（`±128`）具备约 5× 余量。
+  - 在真实权重样本输入下，`twin_int8_hw_sfu` 达到 `LayerNorm=51.39 dB`、`Softmax=41.14 dB`、`GELU=36.44 dB`，端到端 Logits SQNR `12.60 dB`（高于同输入 `twin_int8` 的 `12.27 dB`）。本机暂无 ImageNet-1k 验证集图片，真实 Top-1/Top-5 待数据集就绪后由 `eval_imagenet.py --data-dir` 实测。
+- **定点硬件 SFU 与 XSim 0-LSB 验证**：
+  - 新增 `vit_z7035/sfu_fixed.py`、`vit_z7035/tests/test_sfu_fixed.py` 及纯 Verilog-2001 RTL（`mypaper/rtl/sfu_gelu.v`、`sfu_softmax.v`、`sfu_layernorm.v`、`sfu_unit.v`、`sfu_axi_wrapper.v`）。
+  - `python -m unittest discover -s tests -v` **9/9 通过**（`6.398 s`）；`test_sfu_axi.tcl`（`mypaper/sim/tb_sfu_axi.sv`）全张量 XSim 协同仿真输出 `SFU_AXI_ALL_PASS`（LayerNorm `197×192`: `357,845` cyc，Softmax `197×197`: `249,211` cyc，GELU `197×768`: `264,780` cyc，边界用例 `18` cyc，227,929+ 元素全部 0-LSB 一致）。
+- **Vivado OOC 与 `vit_soc_p64` 全系统集成（`xc7z035ffg676-2`, 100 MHz）**：
+  - `synth_sfu_ooc.tcl`：`sfu_unit` 独立 OOC 占用 `1,673 (0.97%)` LUT、`895 (0.26%)` FF、`0.5 (0.10%)` BRAM36、`6 (0.67%)` DSP，`WNS=+2.493 ns`、`WHS=+0.089 ns`、动态功耗估算 `0.025 W`。
+  - `build_vit_soc_p64.tcl`：将 `gemm_0 (P=64 @ HP0)` 与 `sfu_0 (@ HP1)` 集成至同一 PS7 系统并导出 `vit_soc_p64.xsa`（`PCW_PACKAGE_NAME=ffg676`），100 MHz 全收敛（LUT `14,830 (8.63%)`、FF `6,163 (1.79%)`、BRAM36 `0.5 (0.10%)`、DSP `74 (8.22%)`、`WNS=+0.306 ns`、`WHS=+0.047 ns`、`WPWS=+4.232 ns`，0 Failing Endpoints，无向量估算总功耗 `1.912 W`，其中 PS7 `1.537 W`、PL 动态 `0.160 W`、Device Static `0.214 W`）；同步新增裸机驱动 `mypaper/sw/vit_soc_test.c` 与详细报告 `mypaper/SFU_AND_VIT_SOC.md`。
+
+---
+
 ## [2026-12-12] 确认目标器件封装为 `xc7z035ffg676-2` 并完成脚本统一与 `gemm_soc_p64` 重建复核
 - **器件封装核实**：
   - 实物确认目标开发板为 **ALINX AX7Z035B V2.0**（保留原装散热风扇未拆），依据官方手册第 6 页定为 `XC7Z035-2FFG676I`，经本机 Vivado 2025.2 `get_parts` / `report_property` 核验对应标准 1.0V `-2` 速度等级器件 **`xc7z035ffg676-2`**（与 `xc7z035fbg676-2` 拥有相同芯片内核资源与 `-2` 速度等级，差异在于封装引脚定义及封装延迟）。
