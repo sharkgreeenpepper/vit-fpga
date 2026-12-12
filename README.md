@@ -6,16 +6,15 @@
 
 ## 一、核心架构与技术路线
 
-1. **PS/PL 异构协同系统（`gemm_soc` / `gemm_soc_p64`）**
-   - **控制通路**：PS7 `M_AXI_GP0` → AXI Interconnect → `gemm_0/S_AXI_CTRL`（AXI4-Lite 从口，基址 `0x43C00000`），支持运行时配置矩阵维数 `M/K/N`、分块尺寸 `cfg_tm/cfg_tk/cfg_tn`、DDR 基址及读取硬件性能计数器（总周期、装填周期、计算周期、双缓冲重叠周期、实读字节数）。
-   - **数据通路**：`gemm_0/M_AXI_MEM`（64-bit AXI4-Full 主口）→ AXI Interconnect → PS7 `S_AXI_HP0`（直连 DDR3，映射 `0x00000000–0x3FFFFFFF`），支持任意字节非对齐地址读（跨 8B 自动 2-beat 拼接移位）与字节选通 INT32 写回。
-2. **可参数化宽总线双缓冲矩阵乘核（`gemm_tiled_wide`）**
-   - 输出驻留（Output-Stationary）分块数据流，原生支持质数序列长度 `T=197` 等非整块尾块（零越界读取）与跨 `K` 块部分和累加。
-   - **乒乓双缓冲**：独立装填 FSM 与计算/排空 FSM，实测隐藏 **93.2%–99.8%** 的操作数装填周期。
-   - **DSP 并行度可扩展**：`P ∈ {8, 16, 32, 64}` 并行 INT8×INT8→INT32 DSP48E1 MAC。
-3. **存储带宽感知解析代价模型与 DeiT-Tiny PTQ 软件参考（`vit_z7035/`）**
-   - 基于实测建立解析周期/流量模型，跨 `P=8/16/32/64` 校核平均相对误差 **0.02%（最大 0.13%）**。
-   - 实现完整 12 层 DeiT-Tiny 纯 NumPy 推理参考（FP32 / Uniform INT8 / Twin-Uniform INT8 PTQ），并与 RTL 核完成 **0-LSB 逐元素硬件一致性验证**。
+1. **PS/PL 异构协同系统（`vit_soc_p64` / `gemm_soc_p64`）**
+   - **控制通路**：PS7 `M_AXI_GP0` → AXI Interconnect → `gemm_0/S_AXI_CTRL`（`0x43C00000`）与 `sfu_0/S_AXI_CTRL`（`0x43C10000`），支持运行时配置矩阵维数、分块尺寸、非线性算子模式（GELU/Softmax/LayerNorm）、DDR 基址及读取硬件性能计数器。
+   - **数据通路**：`gemm_0/M_AXI_MEM` → `S_AXI_HP0` 与 `sfu_0/M_AXI_MEM` → `S_AXI_HP1`（双 64-bit AXI4-Full 直连 DDR3，映射 `0x00000000–0x3FFFFFFF`），分别支持任意字节非对齐读/INT32 写回与 2B 对齐半字缓存读写。
+2. **可参数化宽总线双缓冲矩阵乘核与定点非线性单元（`gemm_tiled_wide` + `sfu_unit`）**
+   - `gemm_tiled_wide`：输出驻留分块数据流，原生支持 `T=197` 非整块尾块与乒乓双缓冲（隐藏 **93.2%–99.8%** 装填周期），支持 `P ∈ {8, 16, 32, 64}` DSP48E1 并行。
+   - `sfu_unit`：纯定点整数实现 `GELU`（64 段查表 `Q7.8`）、`Softmax`（`ln2` 压缩+256 项 ROM `UQ0.15`）与 `LayerNorm`（整数方差开方 `Q7.8`），经 XSim 验证 **0-LSB 完全一致**，单帧仅需 **73 次**整张量硬件调度。
+3. **存储带宽感知解析代价模型与 DeiT-Tiny 真实权重/PTQ 评测（`vit_z7035/`）**
+   - 解析周期模型跨 `P=8/16/32/64` 校核平均相对误差 **0.02%（最大 0.13%）**。
+   - 已支持官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换（PyTorch↔NumPy `max_abs_err=3.325e-06`）、FP32 / Uniform / Twin-Uniform / 定点硬件 SFU 对比及 ImageNet-1k 评测管线。
 
 ---
 
@@ -29,9 +28,9 @@ big/project/
 ├── TODO.md                    # 后续待办清单与验收标准
 ├── .gitignore                 # 排除第三方仓库、Vivado build/dcp/log/xsa 及临时文件
 ├── mypaper/                   # 主 FPGA 工程（Vivado / Vitis 2025.2）
-│   ├── rtl/                   # 自研 Verilog 核心（matmul_serial*, gemm_tiled_core, gemm_tiled_wide, gemm_axi_wrapper）
+│   ├── rtl/                   # 自研 Verilog 核心（matmul_serial*, gemm_tiled_*, gemm_axi_wrapper, sfu_*）
 │   ├── sim/                   # SystemVerilog 测试台与行为存储/DDR 模型
-│   ├── sw/                    # Vitis ARM 裸机驱动与板上校验程序（gemm_soc_test.c）
+│   ├── sw/                    # Vitis ARM 裸机驱动与板上校验程序（gemm_soc_test.c, vit_soc_test.c）
 │   ├── hls/                   # HG-PIPE 矩阵乘算子对照适配入口
 │   ├── constraints/           # OOC 约束文件
 │   ├── *.tcl                  # 独立可复现的仿真、统一综合、布局布线及 SoC 构建脚本
@@ -39,10 +38,13 @@ big/project/
 └── vit_z7035/                 # Python 参考实现、DeiT-Tiny 量化与代价模型
     ├── baseline.py            # INT8->INT32 分块整数矩阵乘参考
     ├── deit_tiny_spec.py      # DeiT-Tiny 全模型 8 类 110 次 GEMM 维度规格
-    ├── deit_tiny_quant.py     # 完整 12 层 DeiT-Tiny FP32 / Uniform / Twin-Uniform PTQ 参考
+    ├── deit_tiny_quant.py     # 完整 12 层 DeiT-Tiny FP32 / Uniform / Twin-Uniform / HW-SFU 参考
+    ├── sfu_fixed.py           # 与 Verilog 0-LSB 对齐的定点 GELU/Softmax/LayerNorm 参考
+    ├── convert_deit_weights.py # 官方 DeiT-Tiny 权重下载转换与 PyTorch↔NumPy 等价校验
+    ├── eval_imagenet.py       # ImageNet-1k 批量验证与 PTQ/HW-SFU 准确率评测脚本
     ├── cost_model.py          # 带宽与延迟感知解析代价模型及误差校核
     ├── pareto_roofline.py     # Roofline 拐点扫描与固定 SRAM 预算逐层调度分析
-    └── tests/                 # 单元测试（test_integer.py, test_quant.py）
+    └── tests/                 # 单元测试（test_integer.py, test_quant.py, test_sfu_fixed.py）
 ```
 
 > 注：`mypaper/third_party/`（`HG-PIPE`、`FlexViT`）及外部开源参考工程仅保留在本地作调研对比，不纳入 Git 追踪与自研成果统计。
@@ -59,27 +61,32 @@ big/project/
 | **PS7+GEMM 系统集成（M4）** | AXI4 端到端仿真 3/3 通过；`gemm_soc (P=16)` 布局布线 100 MHz 时序收敛（WNS=+0.758 ns），导出 `.xsa` 与裸机驱动 | [SOC_INTEGRATION_M4.md](mypaper/SOC_INTEGRATION_M4.md) |
 | **Roofline 与 Pareto 扩展（方向 A）** | `P=64` 在 `BW=2` 跨过带宽拐点；16 组 XSim 校核误差 0.02%（最大 0.13%）；`P=8/16/32/64` 布局布线全收敛（`P=64` 仅占 6.58% LUT / 7.33% DSP） | [PARETO_SCALING_A.md](mypaper/PARETO_SCALING_A.md) |
 | **量化参考与 `P=64` SoC（方向 B）** | 12 层 DeiT-Tiny Twin-Uniform PTQ 将 Post-Softmax SQNR 提升至 40.62 dB；Python→`P=64` AXI 38,809 元素 0-LSB 一致；`gemm_soc_p64` 全系统布线收敛（7.14% LUT, 7.44% DSP, WNS=+0.370 ns） | [QUANT_AND_SOC_P64.md](mypaper/QUANT_AND_SOC_P64.md) |
+| **定点 SFU 与真实权重集成** | 完成官方 DeiT-Tiny 真实权重转换（PyTorch↔NumPy 误差 `3.325e-06`）与 ImageNet-1k 评测管线；实现定点 GELU/Softmax/LayerNorm RTL 并通过 22.8 万余元素 XSim 0-LSB 验证；`vit_soc_p64 (GEMM+SFU)` 在 `xc7z035ffg676-2` 100 MHz 收敛（8.63% LUT, 8.22% DSP, WNS=+0.306 ns） | [SFU_AND_VIT_SOC.md](mypaper/SFU_AND_VIT_SOC.md) |
 
 ---
 
 ## 四、快速复现命令
 
-- **Python 单元测试与量化导出**：
+- **Python 单元测试与真实权重/SFU 向量导出**：
   ```powershell
   cd vit_z7035
   python -m unittest discover -s tests -v
+  python convert_deit_weights.py
+  python eval_imagenet.py --self-test
   python deit_tiny_quant.py --export-hex ..\mypaper\sim
+  python sfu_fixed.py --export-sfu-hex ..\mypaper\sim
   ```
 - **RTL / AXI 协同仿真与全系统综合布线**（Vivado 2025.2）：
   ```powershell
   cd mypaper
   C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat -mode batch -source test_gemm_axi_p64.tcl
-  C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat -mode batch -source build_gemm_soc_p64.tcl
+  C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat -mode batch -source test_sfu_axi.tcl
+  C:\AMDDesignTools\2025.2\Vivado\bin\vivado.bat -mode batch -source build_vit_soc_p64.tcl
   ```
 
 ---
 
 ## 五、证据边界声明
 
-- 当前所有硬件指标均来自 **Vivado/XSim 2025.2 行为仿真、Vivado OOC/全系统布局布线时序与无向量功耗估算**：目标板卡封装已依据 ALINX AX7Z035B 官方手册第 6 页确认为 **`xc7z035ffg676-2`**（保留原装散热风扇未拆），全部活跃构建/仿真脚本及主力 `gemm_soc_p64` 全系统布局布线已在 `xc7z035ffg676-2` 下统一并重新验证通过；早期 M1–M4 与方向 A 历史阶段报告保留为 `xc7z035fbg676-2` 归档数据（两者同芯片内核资源与 `-2` 速度等级），最终上板 `.bit` 与 AX7Z035B 实板延迟/功耗实测仍待完成。
-- 软件量化部分验证了 12 层完整结构、量化 SQNR 对比与软硬件 0-LSB 一致性，因本地暂缺官方预训练权重与 ImageNet-1k 验证集，尚未测得真实 Top-1 准确率。
+- 当前所有硬件指标均来自 **Vivado/XSim 2025.2 行为仿真、Vivado OOC/全系统布局布线时序与无向量功耗估算**：目标板卡封装已依据 ALINX AX7Z035B 官方手册第 6 页确认为 **`xc7z035ffg676-2`**（保留原装散热风扇未拆），全部活跃构建/仿真脚本及主力 `gemm_soc_p64` / `vit_soc_p64` 全系统布局布线均已在 `xc7z035ffg676-2` 下统一并验证通过；早期 M1–M4 与方向 A 历史阶段报告保留为 `xc7z035fbg676-2` 归档数据（两者同芯片内核资源与 `-2` 速度等级），最终上板 `.bit` 与 AX7Z035B 实板延迟/功耗实测仍待完成。
+- 软件量化部分已完成官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换、PyTorch↔NumPy FP32 等价校验、样本输入 PTQ/HW-SFU SQNR 对比及软硬件 0-LSB 一致性，并已搭建完整 ImageNet-1k 评测脚本 `eval_imagenet.py`；因本地暂缺 ImageNet-1k 50,000 张验证集图片，尚未实测真实 Top-1/Top-5 准确率。

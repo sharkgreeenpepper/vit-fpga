@@ -32,3 +32,11 @@ __pycache__/
 *.pyc
 .DS_Store
 Thumbs.db
+
+# Model weights & external datasets
+/vit_z7035/weights/
+/vit_z7035/data/
+*.npz
+*.pth
+*.bin
+*.safetensors
