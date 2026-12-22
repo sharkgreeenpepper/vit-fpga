@@ -216,18 +216,58 @@ module gemm_tiled_bram #(
                                : (c_c_row_base + ng[C_ADDR_W-1:0]);
  wire [32*P-1:0] c_bram_q_flat;
 
- // Registered DSP48E1 MAC pipeline signals
+ // Registered DSP48E1 MAC pipeline control signals
  reg                     s1_vld, s2_vld, s3_vld;
  reg [BEAT_BITS-1:0]     s1_asel;
  reg [15:0]              s1_ng, s2_ng, s3_ng;
  reg signed [7:0]        a_s2;
  reg [8*P-1:0]           b_s2;
- (* use_reg = "true" *) reg signed [15:0] prod_s3 [0:P-1];
- (* use_dsp = "yes" *)  reg signed [31:0] acc_vec [0:P-1];
+ wire signed [31:0]      acc_vec [0:P-1];
+ wire                    c_load_acc = busy && (comp_state == C_INIT_LOAD);
+ wire                    m_pipe_en  = busy && (comp_state == C_MAC) && s2_vld;
+ wire                    p_pipe_en  = busy && (comp_state == C_MAC) && s3_vld;
 
+ // Guaranteed Single-DSP48E1-per-lane MACC (MREG=1, PREG=1, direct C-port preload)
+ // Cuts DSP usage strictly in half vs split-attribute inference (P=64->66, P=128->130 incl. 2 addr mults)
  genvar gp;
  generate
   for (gp = 0; gp < P; gp = gp + 1) begin : gen_c_lane
+   wire signed [31:0] lane_load_val = c_first_k ? 32'sd0 : $signed(c_bram_q_flat[gp*32 +: 32]);
+   wire               lane_active   = ((s3_ng << P_BITS) + gp[15:0] < c_neff);
+   wire [47:0]        dsp_p;
+   wire [6:0]         dsp_opmode    = c_load_acc ? 7'b011_00_00 : 7'b010_01_01;
+
+   DSP48E1 #(
+    .A_INPUT("DIRECT"), .B_INPUT("DIRECT"),
+    .USE_DPORT("FALSE"), .USE_MULT("MULTIPLY"), .USE_SIMD("ONE48"),
+    .AREG(0), .BREG(0), .CREG(0), .DREG(0), .ADREG(0),
+    .MREG(1), .PREG(1), .ACASCREG(0), .BCASCREG(0),
+    .ALUMODEREG(0), .CARRYINREG(0), .CARRYINSELREG(0),
+    .INMODEREG(0), .OPMODEREG(0)
+   ) u_macc_dsp (
+    .CLK(clk),
+    .A({{22{a_s2[7]}}, a_s2}),
+    .B({{10{b_s2[gp*8+7]}}, b_s2[gp*8 +: 8]}),
+    .C({{16{lane_load_val[31]}}, lane_load_val}),
+    .D(25'd0),
+    .CARRYIN(1'b0),
+    .CARRYINSEL(3'b000),
+    .ALUMODE(4'b0000),
+    .INMODE(5'b00000),
+    .OPMODE(dsp_opmode),
+    .ACIN(30'd0), .BCIN(18'd0), .PCIN(48'd0), .CARRYCASCIN(1'b0), .MULTSIGNIN(1'b0),
+    .CEA1(1'b0), .CEA2(1'b0), .CEB1(1'b0), .CEB2(1'b0),
+    .CEC(1'b0), .CED(1'b0), .CEAD(1'b0), .CEM(m_pipe_en),
+    .CEP(c_load_acc || (p_pipe_en && lane_active)),
+    .CEALUMODE(1'b0), .CECARRYIN(1'b0), .CECTRL(1'b0), .CEINMODE(1'b0),
+    .RSTA(1'b0), .RSTB(1'b0), .RSTC(1'b0), .RSTD(1'b0), .RSTM(!rstn), .RSTP(!rstn),
+    .RSTALLCARRYIN(1'b0), .RSTALUMODE(1'b0), .RSTCTRL(1'b0), .RSTINMODE(1'b0),
+    .P(dsp_p),
+    .ACOUT(), .BCOUT(), .PCOUT(), .CARRYCASCOUT(), .MULTSIGNOUT(),
+    .CARRYOUT(), .OVERFLOW(), .UNDERFLOW(), .PATTERNBDETECT(), .PATTERNDETECT()
+   );
+   assign acc_vec[gp] = dsp_p[31:0];
+
    (* ram_style = "block" *) reg [31:0] c_ram [0:C_SZ-1];
    reg [31:0] c_ram_q;
    always @(posedge clk) begin
@@ -325,8 +365,6 @@ module gemm_tiled_bram #(
    bytes_read_a      <= 64'd0;
    bytes_read_b      <= 64'd0;
    for (p = 0; p < P; p = p + 1) begin
-    prod_s3[p]       <= 16'sd0;
-    acc_vec[p]       <= 32'sd0;
     dr_word_cache[p] <= 32'd0;
    end
   end else begin
@@ -531,23 +569,9 @@ module gemm_tiled_bram #(
       b_s2 <= b_bram_q_flat;
      end
 
-     // Stage 2 -> Stage 3 (DSP48E1 MREG multiply)
+     // Stage 2 -> Stage 3 (DSP48E1 MREG multiply + PREG accumulate handled inside gen_c_lane)
      s3_vld <= s2_vld;
      s3_ng  <= s2_ng;
-     if (s2_vld) begin
-      for (p = 0; p < P; p = p + 1) begin
-       prod_s3[p] <= $signed(a_s2) * $signed(b_s2[8*p +: 8]);
-      end
-     end
-
-     // Stage 3 -> Accumulate (DSP48E1 PREG)
-     if (s3_vld) begin
-      for (p = 0; p < P; p = p + 1) begin
-       if ((s3_ng << P_BITS) + p[15:0] < c_neff) begin
-        acc_vec[p] <= acc_vec[p] + {{16{prod_s3[p][15]}}, prod_s3[p]};
-       end
-      end
-     end
     end else begin
      s1_vld <= 1'b0;
      s2_vld <= 1'b0;
@@ -583,10 +607,7 @@ module gemm_tiled_bram #(
      end
 
      C_INIT_LOAD: begin
-      for (p = 0; p < P; p = p + 1) begin
-       if (c_first_k) acc_vec[p] <= 32'sd0;
-       else acc_vec[p] <= $signed(c_bram_q_flat[32*p +: 32]);
-      end
+      // Synchronous preload into gen_c_lane DSP48E1 PREG occurs via c_load_acc this cycle
       ki         <= 16'd0;
       comp_state <= C_MAC;
      end

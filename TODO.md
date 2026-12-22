@@ -23,10 +23,10 @@
   - 已完成消除二次量化误差的真双子矩阵纯移位 PTQ（`p2twin_int8_hw_sfu`：`72.08% / 91.07%`，全量 50k 仅 `-0.06%` Top-1 / `-0.06%` Top-5！）、`uniform_int8_hw_sfu`（`71.89% / 90.87%`）、质数维度 `T={197,257,577}` 4 路突发消融（`PRIME_ABL_ALL_PASS`）与精确突发代价模型（`AR/AW` 误差 `0.00%`，周期误差 `0.53%`），报告见 `mypaper/PHASE_B1_ABLATION.md`。
 - [x] **阶段 B2（BRAM36 同步读 + DSP48E1 流水线重构，目标 `150–200 MHz`）**：
   - 已完成 `gemm_tiled_bram.v`（7 组 XSim 0-LSB 通过），`P=64`（`5,284` LUT, `674` LUTMem, `WNS=+0.243 ns`, `Fmax≈210.2 MHz`）与 `P=128`（`9,641` LUT, `1,362` LUTMem, `WNS=+0.151 ns`, `Fmax≈206.2 MHz`, `51.2 GOPS`）均零违例收敛于 **`200 MHz`**，报告见 `mypaper/PHASE_B2_BRAM_FMAX.md`。
-- [ ] **阶段 B3（`MREG+PREG` 单 DSP 打包 + 资源共享统一 0-LSB SFU + `GEMM→SFU` 片上直连融合 `vit_soc_v3`）**：
-  - 合并 `prod_s3`/`acc_vec` 减半 DSP 占用（`130->66` / `258->130`）；重构 `sfu_unified.v` 压缩面积 30%–45% 且保持 0-LSB；打通 `Q@K^T → Softmax` 与 `FC1 → GELU` 片上旁路，构建 `150–200 MHz` 全系统 `vit_soc_v3`。
+- [x] **阶段 B3（`MREG+PREG` 单 DSP 打包 + 资源共享统一 0-LSB SFU + `GEMM→SFU` 片上直连融合 `vit_soc_v3`）**：
+  - 已完成原生单 `DSP48E1` 打包（DSP 严格减半：`P=64: 130→66` / `P=128: 258→130`，`200 MHz` `Fmax=217.7/210.8 MHz`）；`sfu_unified.v` 实现 `0` BRAM、`4` DSP（`-33.3%`）且 `150 MHz` 收敛（`227,929` 元素 0-LSB）；`gemm_sfu_fused_wrapper.v` 5/5 用例 0-LSB 通过（`AW` `-48.0%–51.0%`）；全系统 **`vit_soc_v3`（`150 MHz`）** LUT 减半至 `10,349 (6.02%)`、`WNS=+0.304 ns`（`0` 违例），报告见 `mypaper/PHASE_B3_UNIFIED_FUSED_SOC.md`。
 - [ ] **实物上板闭环验证（阶段 B4 / 方向 C，需硬件就绪后执行）**：
-  - 结合 AX7Z035B V2.0 引脚/DDR3 预设约束为 `vit_soc_v2` 生成 `.bit`，在 Vitis 导入 `build/vit_soc_v2/vit_soc_v2.xsa` 并编译链接 `sw/vit_deit_runtime.c`（加载 `deit_tiny_weights.bin` 至 DDR），采集 12 层 DeiT-Tiny 真实板上延迟（FPS）、HP 口实测带宽与整板实测功耗（GOPS/W），并加入 CPU/GPU 基线横向对比。
+  - 结合 AX7Z035B V2.0 引脚/DDR3 预设约束为 `vit_soc_v3`（`150 MHz`）或 `vit_soc_v2`（`100 MHz`）生成 `.bit`，在 Vitis 导入 `.xsa` 并升级编译 `sw/vit_deit_runtime.c`（适配 `0x40..0x4C` 融合寄存器，加载 `deit_tiny_weights.bin` 至 DDR），采集 12 层 DeiT-Tiny 真实板上延迟（FPS）、HP 口实测带宽与整板实测功耗（GOPS/W），并加入 CPU/GPU 基线横向对比。
 
 ---
 

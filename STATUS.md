@@ -4,6 +4,21 @@
 
 ---
 
+## [2026-12-22] 阶段 B3：单 `DSP48E1` 打包、资源共享统一 SFU 与 `150 MHz` 片上融合 `vit_soc_v3`（分支 `feat/b3-unified-sfu-and-vit-soc-v3`）
+- **支柱 B3-1（单 `DSP48E1` `MREG+PREG` 原生打包）**：
+  - `mypaper/rtl/gemm_tiled_bram.v` 在 `gen_c_lane` 内直接例化原语 `DSP48E1`（`MREG=1, PREG=1, CREG=0`）；修复 `tb_gemm_tiled_bram.sv` 等待 `glbl.GSR`（100 ns）后释放 `rstn`，8/8 用例 `BRAM_GEMM_ALL_PASS`（与基线周期数 100% 一致）。
+  - `impl_bram_fmax.tcl` OOC 实测（`xc7z035ffg676-2`）：`P=64` DSP `130→66 (-49.2%)`、LUT `5,284→3,628 (-31.3%)`、LUTMem `674→72 (-89.3%)`、`200 MHz` **`WNS=+0.406 ns`（`Fmax≈217.7 MHz`）**、`0.646 W (-19.7%)`；`P=128` DSP `258→130 (-49.6%)`、LUT `9,641→6,318 (-34.5%)`、LUTMem `1,362→72 (-94.7%)`、`200 MHz` **`WNS=+0.256 ns`（`Fmax≈210.8 MHz`）**、`1.013 W (-33.8%)`。
+- **支柱 B3-2（资源共享统一 0-LSB SFU）**：
+  - 新增 `mypaper/rtl/sfu_unified.v`（1 组共享行缓冲 `x_buf/aux_buf`、1 个 48-bit 恢复除法器、1 个 2 级流水化 `25×25` DSP 乘法器、分布式 ROM `EXP2_NEG_LUT` 与复用 `sfu_gelu`）及 `mypaper/rtl/sfu_axi_unified_wrapper.v`。
+  - XSim `test_sfu_unified.tcl` 校验 227,929 个真实 DeiT-Tiny Block-0 元素输出 **`SFU_UNIFIED_ALL_PASS`**（0-LSB）。
+  - OOC 实测（`synth_sfu_unified_ooc.tcl`）：`100 MHz` `1,653` LUT、`0` BRAM（`-100%`）、`4` DSP（`-33.3%`）、`WNS=+3.324 ns`、`Dyn=0.022 W (-12.0%)`；`150 MHz` **`WNS=+0.548 ns`**（零违例闭合）；`200 MHz` `WNS=-0.038 ns`（仅 3 端点，`Fmax≈198.5 MHz`）。
+- **支柱 B3-3（片上 `GEMM→Requant→SFU` 融合与 `150 MHz` 全系统 `vit_soc_v3`）**：
+  - 新增 `mypaper/rtl/gemm_sfu_fused_wrapper.v`（7-bit AXI-Lite `0x40..0x4C`、2 级流水化 `INT32→Q7.8` 反量化器、`MAX_TM×256×16b` Softmax 行组装 `row_buf`、统一 64-bit 写合并及 `wp1→wp2` 2 级写地址寄存器流水线）；独立对接 Python `sfu_fixed.py` 全动态范围黄金向量运行 `test_gemm_sfu_fused.tcl` 输出 **`FUSED_ALL_PASS`**（5/5 用例 0-LSB，`m1_gelu_197x64x197` 仅 `+78` cyc / `+0.07%`、`AW` `-48.0%`；`m2_sm_197x64x197` `AW=9,703` `-51.0%` 满载打包）。
+  - 新增 `mypaper/build_vit_soc_v3.tcl`（`150 MHz` + `phys_opt_design` + `post_route_phys_opt_design`），导出 `build/vit_soc_v3/vit_soc_v3.xsa`（`252,433` bytes）。全系统实测：**`10,349 (6.02%)` LUT（较 `vit_soc_v2` `-49.4%`）**、**`636 (0.90%)` LUTMem（`-93.9%`）**、`8,227` FF、`49` BRAM Tile、`80` DSP、**`WNS=+0.304 ns`、`WHS=+0.070 ns`、`WPWS=+2.565 ns`（0 Failing Endpoints / `40,445`）**、总功耗 `2.118 W`（PS7 `1.543 W` + PL 动态 `0.356 W` + Static `0.219 W`）。
+- 归档中文报告：`mypaper/PHASE_B3_UNIFIED_FUSED_SOC.md`。
+
+---
+
 ## [2026-12-22] 阶段 B2：BRAM36 同步读与 3 级流水线重构突破 `200 MHz` / `51.2 GOPS`（分支 `feat/b2-bram-pipeline-fmax`）
 - 新增接口兼容核心 `mypaper/rtl/gemm_tiled_bram.v`（`a_buf`/`b_buf` 按 64b 子 bank、`c_buf` 按 32b lane bank 映射至 SDP BRAM；`BRAM -> a_s2/b_s2 -> prod_s3 -> acc_vec` 流水；消除动态地址乘除法；输出字内缓存 1 元素/周期连续吐出）。
 - 新增 XSim 测试 `mypaper/sim/tb_gemm_tiled_bram.sv` / `mypaper/test_gemm_tiled_bram.tcl`：**7 组用例全部 0-LSB 通过**（`BRAM_GEMM_ALL_PASS`；`P=64, 197×64×197`: `102,396` cyc、`P=128, 197×64×197`: `71,000` cyc）。

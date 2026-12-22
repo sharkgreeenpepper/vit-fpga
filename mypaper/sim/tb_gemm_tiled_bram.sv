@@ -145,7 +145,8 @@ module tb_gemm_tiled_bram;
  endtask
 
  initial begin
-  repeat(5) @(negedge clk); rstn = 1'b1;
+  // Wait past Xilinx unisims_ver glbl.GSR (100 ns) before releasing rstn
+  repeat(25) @(negedge clk); rstn = 1'b1;
   run_p64("p64_edge_1x1x1",    1,  1,   1, 64, 32, 64);
   run_p64("p64_wrap_1x65535x1", 1, 65535, 1, 64, 32, 64);
   run_p64("p64_odd_17x33x65", 17, 33,  65, 16, 16, 64);

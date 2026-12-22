@@ -67,6 +67,7 @@ big/project/
 | **全量 ImageNet-1k（50,000 / 49,872 张）评测** | 官方 DeiT-Tiny 权重 8 模式实测：`fp32` **`72.14% / 91.13%`**、`uniform_int8_hw_sfu` `71.89% / 90.87%`、`p2twin_int8_hw_sfu`（真双子矩阵 + 纯移位 + 0-LSB 硬件 SFU）**`72.08% / 91.07%`**（严格 49,872 留出 **`72.08% / 91.08%`**，`-0.07% / -0.05%`） | [IMAGENET_ACCURACY_EVAL.md](mypaper/IMAGENET_ACCURACY_EVAL.md)、[PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
 | **阶段 B1：双区间拆解与质数维度突发消融** | 局部 MSE 降 **13.4×–157.8×**；A→B→C→D 严格单调（`B−A=+0.27%`、`C−B=+0.11%`、`D−C=+0.04%`，总计 `+0.42%`）；质数 $T \in \{197,257,577\}$ 零填充突发较单拍加速 **2.60×–2.79×**；代价模型 `AR/AW` 误差 **`0.00%`**、周期误差 **`0.53%`** | [PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
 | **阶段 B2：BRAM36 流水线重构与 `200 MHz` 扫频** | `gemm_tiled_bram` 通过 7 组 XSim 0-LSB 验证；LUTRAM 暴降 **87.2%–93.2%**（LUT 降 **2.3×–3.0×**）；`P=64`（`5,284` LUT, `34` BRAM）与 `P=128`（`9,641` LUT, `66` BRAM）均零违例收敛于 **`200 MHz`**（`Fmax=210.2 / 206.2 MHz`，理论峰值 **`51.2 GOPS`**） | [PHASE_B2_BRAM_FMAX.md](mypaper/PHASE_B2_BRAM_FMAX.md) |
+| **阶段 B3：单 `DSP48E1` 打包、统一 SFU 与 `150 MHz` 融合 SoC** | 单 DSP `gemm_tiled_bram` 将 DSP 严格减半（`P=64: 130→66`、`P=128: 258→130`）且 `200 MHz` `Fmax` 升至 **`217.7 / 210.8 MHz`**；`sfu_unified` 实现 `0` BRAM、`4` DSP（`-33.3%`）且 `150 MHz` 收敛（`227,929` 元素 0-LSB）；`gemm_sfu_fused_wrapper` 5/5 用例 0-LSB 通过（GELU 融合仅 `+0.07%` 周期、`AW` 减 `48.0%–51.0%`）；全系统 **`vit_soc_v3`（`150 MHz`）** LUT 减半至 **`10,349 (6.02%)`**、LUTMem `636 (-93.9%)`、`WNS=+0.304 ns`（`0` 违例），导出 `.xsa` | [PHASE_B3_UNIFIED_FUSED_SOC.md](mypaper/PHASE_B3_UNIFIED_FUSED_SOC.md) |
 
 ---
 
