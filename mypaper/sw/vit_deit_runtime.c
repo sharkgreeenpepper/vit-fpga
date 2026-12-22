@@ -202,18 +202,26 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
 
         /* 3-Head Multi-Head Self-Attention */
         for (uint32_t h = 0; h < 3U; ++h) {
-            /* Extract Q_h (197x64) and K_h^T (64x197) into scratch_a & scratch_b */
-            float q_head[197 * 64], k_head_t[64 * 197], v_head[197 * 64];
+            /* Reuse ctx->mlp_buf (>= 197 * 768 floats) as staging workspace to avoid large stack arrays */
+            float *head_tmp = ctx->mlp_buf;
+
+            /* Extract Q_h (197x64) -> quantize to scratch_a */
             for (uint32_t r = 0; r < 197U; ++r) {
                 const float *row_qkv = ctx->qkv_buf + r * 576U;
                 for (uint32_t d = 0; d < 64U; ++d) {
-                    q_head[r * 64U + d]      = row_qkv[h * 64U + d];
-                    k_head_t[d * 197U + r]   = row_qkv[192U + h * 64U + d];
-                    v_head[r * 64U + d]      = row_qkv[384U + h * 64U + d];
+                    head_tmp[r * 64U + d] = row_qkv[h * 64U + d];
                 }
             }
-            float sq = quantize_sym_i8(q_head, (int8_t *)ctx->scratch_a, 197U * 64U);
-            float sk = quantize_sym_i8(k_head_t, (int8_t *)ctx->scratch_b, 64U * 197U);
+            float sq = quantize_sym_i8(head_tmp, (int8_t *)ctx->scratch_a, 197U * 64U);
+
+            /* Extract K_h^T (64x197) -> quantize to scratch_b */
+            for (uint32_t r = 0; r < 197U; ++r) {
+                const float *row_qkv = ctx->qkv_buf + r * 576U;
+                for (uint32_t d = 0; d < 64U; ++d) {
+                    head_tmp[d * 197U + r] = row_qkv[192U + h * 64U + d];
+                }
+            }
+            float sk = quantize_sym_i8(head_tmp, (int8_t *)ctx->scratch_b, 64U * 197U);
             if (hw_gemm_dispatch((int8_t *)ctx->scratch_a, (int8_t *)ctx->scratch_b, ctx->scratch_c,
                                  197, 64, 197, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, stats) != 0) {
                 return -5;
@@ -231,9 +239,17 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
                 ctx->mlp_buf[i] = (float)ctx->sfu_out[i] / 32768.0f;
             }
 
-            /* Attention * V_h (197x197) * (197x64) -> (197x64) */
+            /* Quantize Attention probs into scratch_a before reusing ctx->mlp_buf for V_h */
             float sp = quantize_sym_i8(ctx->mlp_buf, (int8_t *)ctx->scratch_a, 197U * 197U);
-            float sv = quantize_sym_i8(v_head, (int8_t *)ctx->scratch_b, 197U * 64U);
+
+            /* Extract V_h (197x64) -> quantize to scratch_b */
+            for (uint32_t r = 0; r < 197U; ++r) {
+                const float *row_qkv = ctx->qkv_buf + r * 576U;
+                for (uint32_t d = 0; d < 64U; ++d) {
+                    head_tmp[r * 64U + d] = row_qkv[384U + h * 64U + d];
+                }
+            }
+            float sv = quantize_sym_i8(head_tmp, (int8_t *)ctx->scratch_b, 197U * 64U);
             if (hw_gemm_dispatch((int8_t *)ctx->scratch_a, (int8_t *)ctx->scratch_b, ctx->scratch_c,
                                  197, 197, 64, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, stats) != 0) {
                 return -7;

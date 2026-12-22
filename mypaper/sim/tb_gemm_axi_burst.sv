@@ -17,7 +17,7 @@ module tb_gemm_axi_burst;
  wire [1:0]  m_awburst; wire m_awlock; wire [3:0] m_awcache; wire [2:0] m_awprot; wire [3:0] m_awqos;
  wire m_awvalid; reg m_awready = 1;
  wire [63:0] m_wdata; wire [7:0] m_wstrb; wire m_wlast; wire m_wvalid; reg m_wready = 1;
- reg  [0:0]  m_bid = 0; reg [1:0] m_bresp = 0; reg m_bvalid = 0; wire m_bready;
+ reg  [0:0]  m_bid = 0; wire [1:0] m_bresp; reg m_bvalid = 0; wire m_bready;
 
  wire [0:0]  m_arid; wire [31:0] m_araddr; wire [7:0] m_arlen; wire [2:0] m_arsize;
  wire [1:0]  m_arburst; wire m_arlock; wire [3:0] m_arcache; wire [2:0] m_arprot; wire [3:0] m_arqos;
@@ -52,36 +52,56 @@ module tb_gemm_axi_burst;
 
  integer ar_cnt = 0, aw_cnt = 0;
 
- // AXI4-Full Read Responder (supports multi-beat ARLEN INCR bursts)
- reg rd_act = 0; reg [31:0] rd_cur_addr = 0; reg [7:0] rd_rem = 0; integer k;
+ // Error injection controls (driven only from initial block)
+ reg     inj_rd_err_en     = 0;
+ integer inj_rd_err_ar_idx = 0;
+ integer inj_rd_err_beat   = 3;
+ reg     inj_wr_err_en     = 0;
+ integer inj_wr_err_aw_idx = 0;
+
+ // Error/response counters (driven only from responder always blocks)
+ integer inj_rd_err_fired = 0;
+ integer inj_wr_err_fired = 0;
+ integer b_resp_idx       = 0;
+
+ assign m_bresp = (inj_wr_err_en && ((b_resp_idx + 1) == inj_wr_err_aw_idx)) ? 2'b10 : 2'b00;
+
+ // AXI4-Full Read Responder (supports multi-beat ARLEN INCR bursts + optional SLVERR injection)
+ reg rd_act = 0; reg [31:0] rd_cur_addr = 0; reg [7:0] rd_rem = 0; reg [2:0] rd_beat_cnt = 0; integer k;
  always @(posedge aclk) begin
   if (!aresetn) begin
-   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rdata <= 64'd0; rd_act <= 1'b0;
+   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rdata <= 64'd0; m_rresp <= 2'b00;
+   rd_act <= 1'b0; rd_beat_cnt <= 3'd0; inj_rd_err_fired <= 0;
   end else if (!rd_act) begin
-   m_arready <= 1'b1; m_rvalid <= 1'b0;
+   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rresp <= 2'b00;
    if (m_arvalid && m_arready) begin
     ar_cnt      <= ar_cnt + 1;
     m_arready   <= 1'b0;
     rd_act      <= 1'b1;
     rd_cur_addr <= m_araddr;
     rd_rem      <= m_arlen;
+    rd_beat_cnt <= 3'd0;
     for (k = 0; k < 8; k = k + 1) m_rdata[8*k +: 8] <= ddr[m_araddr + k];
+    m_rresp     <= (inj_rd_err_en && ((ar_cnt + 1) == inj_rd_err_ar_idx) && (inj_rd_err_beat == 0)) ? 2'b10 : 2'b00;
     m_rvalid    <= 1'b1;
     m_rlast     <= (m_arlen == 8'd0);
    end
   end else if (m_rvalid && m_rready) begin
+   if (m_rresp[1]) inj_rd_err_fired <= inj_rd_err_fired + 1;
    if (rd_rem == 8'd0) begin
-    rd_act <= 1'b0; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_arready <= 1'b1;
+    rd_act <= 1'b0; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rresp <= 2'b00; rd_beat_cnt <= 3'd0; m_arready <= 1'b1;
    end else begin
     rd_rem      <= rd_rem - 8'd1;
+    rd_beat_cnt <= rd_beat_cnt + 3'd1;
     rd_cur_addr <= rd_cur_addr + 32'd8;
     for (k = 0; k < 8; k = k + 1) m_rdata[8*k +: 8] <= ddr[rd_cur_addr + 32'd8 + k];
+    m_rresp     <= (inj_rd_err_en && (ar_cnt == inj_rd_err_ar_idx) && ((rd_beat_cnt + 1) == inj_rd_err_beat)) ? 2'b10 : 2'b00;
     m_rlast     <= (rd_rem == 8'd1);
    end
   end
  end
 
- // AXI4-Full Write Responder with outstanding BRESP queue
+ // AXI4-Full Write Responder with outstanding BRESP queue + optional SLVERR injection
  reg wr_has_aw = 0, wr_has_w = 0;
  reg [31:0] wr_addr_q = 0; reg [63:0] wr_data_q = 0; reg [7:0] wr_strb_q = 0; integer wbi;
  integer b_pending = 0;
@@ -90,7 +110,13 @@ module tb_gemm_axi_burst;
   if (!aresetn) begin
    m_awready <= 1'b1; m_wready <= 1'b1; m_bvalid <= 1'b0;
    wr_has_aw <= 1'b0; wr_has_w <= 1'b0; b_pending <= 0;
+   b_resp_idx <= 0; inj_wr_err_fired <= 0;
   end else begin
+   if (m_bvalid && m_bready) begin
+    b_resp_idx <= b_resp_idx + 1;
+    if (m_bresp[1]) inj_wr_err_fired <= inj_wr_err_fired + 1;
+   end
+
    if (m_awvalid && m_awready) begin wr_addr_q <= m_awaddr; wr_has_aw <= 1'b1; m_awready <= 1'b0; end
    if (m_wvalid && m_wready) begin wr_data_q <= m_wdata; wr_strb_q <= m_wstrb; wr_has_w <= 1'b1; m_wready <= 1'b0; end
 
@@ -157,6 +183,7 @@ module tb_gemm_axi_burst;
  endfunction
 
  integer i, r, c;
+ integer ar_base, aw_base, b_resp_base, rd_err_base, wr_err_base;
  reg [31:0] st, cyc_lo, ld_lo, cp_lo, ov_lo, ba_lo, bb_lo;
  reg [31:0] got_val, exp_val;
  reg signed [63:0] g64;
@@ -224,7 +251,7 @@ module tb_gemm_axi_burst;
   end
   if (!st[1]) begin
    axil_read(6'h24, cyc_lo); axil_read(6'h2C, ld_lo); axil_read(6'h30, cp_lo);
-   $fatal(1, "Case 1 poll timeout: st=0x%08x cyc=%0d ld=%0d cp=%0d ar=%0d aw=%0d rd_st=%0d wr_st=%0d coal=%0d binf=%0d core_done_seen=%0d",
+   $fatal(1, "Case 2 poll timeout: st=0x%08x cyc=%0d ld=%0d cp=%0d ar=%0d aw=%0d rd_st=%0d wr_st=%0d coal=%0d binf=%0d core_done_seen=%0d",
           st, cyc_lo, ld_lo, cp_lo, ar_cnt, aw_cnt, dut.rd_state, dut.wr_state, dut.coal_valid, dut.b_inflight, dut.core_done_seen);
   end
   if (st[2]) $fatal(1, "Case 2 HW error");
@@ -237,6 +264,82 @@ module tb_gemm_axi_burst;
   end
   $display("AXI_BURST_PASS tag=deit_b0_qk_p64 M=197 K=64 N=197 T=32x32x64 cycles=%0d load=%0d comp=%0d overlap=%0d AR=%0d AW=%0d bytesA=%0d bytesB=%0d",
            cyc_lo, ld_lo, cp_lo, ov_lo, ar_cnt, aw_cnt, ba_lo, bb_lo);
+
+  // Prepare small 8x8x8 aligned matrices for Cases 3, 4, 5
+  for (i = 0; i < 8 * 8; i = i + 1) begin
+   ddr[32'h0008_0000 + i] = av(i);
+   ddr[32'h0008_1000 + i] = bv(i);
+  end
+  for (i = 0; i < 8 * 8 * 4; i = i + 1) ddr[32'h0008_2000 + i] = 8'hAA;
+
+  // Case 3: Intermediate Read Beat SLVERR injection
+  ar_base = ar_cnt; aw_base = aw_cnt; b_resp_base = b_resp_idx;
+  rd_err_base = inj_rd_err_fired; wr_err_base = inj_wr_err_fired;
+  inj_rd_err_ar_idx = ar_base + 1;
+  inj_rd_err_beat   = 3;
+  inj_rd_err_en     = 1'b1;
+
+  axil_write(6'h08, 8);
+  axil_write(6'h0C, 8);
+  axil_write(6'h10, 8);
+  axil_write(6'h14, {8'd0, 8'd8, 8'd8, 8'd8});
+  axil_write(6'h18, 32'h0008_0000);
+  axil_write(6'h1C, 32'h0008_1000);
+  axil_write(6'h20, 32'h0008_2000);
+  axil_write(6'h00, 32'h1);
+  st = 0;
+  for (integer poll = 0; poll < 5000 && !st[1]; poll = poll + 1) axil_read(6'h04, st);
+  inj_rd_err_en = 1'b0;
+  if (!st[1]) $fatal(1, "Case 3 poll timeout: st=0x%08x rd_st=%0d wr_st=%0d coal=%0d binf=%0d",
+                     st, dut.rd_state, dut.wr_state, dut.coal_valid, dut.b_inflight);
+  if (st[0])  $fatal(1, "Case 3 busy still set after done: st=0x%08x", st);
+  if (!st[2]) $fatal(1, "Case 3 expected STATUS.error=1 on read SLVERR, got st=0x%08x", st);
+  if ((inj_rd_err_fired - rd_err_base) != 1)
+   $fatal(1, "Case 3 expected 1 injected read error, got %0d", inj_rd_err_fired - rd_err_base);
+  if (dut.rd_state != 0 || dut.wr_state != 0 || dut.coal_valid != 0 || dut.b_inflight != 0)
+   $fatal(1, "Case 3 pipelines not drained: rd=%0d wr=%0d coal=%0d binf=%0d",
+          dut.rd_state, dut.wr_state, dut.coal_valid, dut.b_inflight);
+  $display("AXI_BURST_PASS tag=err_inj_rd_beat3 st=0x%08x rd_err_fired=%0d AR=%0d AW=%0d line_valid=%0d",
+           st, inj_rd_err_fired - rd_err_base, ar_cnt - ar_base, aw_cnt - aw_base, dut.line_valid);
+
+  // Case 4: Final Write BRESP SLVERR injection (8x8x8 -> 32 coalesced 64-bit AW writes)
+  ar_base = ar_cnt; aw_base = aw_cnt; b_resp_base = b_resp_idx;
+  rd_err_base = inj_rd_err_fired; wr_err_base = inj_wr_err_fired;
+  inj_wr_err_aw_idx = b_resp_base + 32;
+  inj_wr_err_en     = 1'b1;
+
+  axil_write(6'h00, 32'h1);
+  st = 0;
+  for (integer poll = 0; poll < 5000 && !st[1]; poll = poll + 1) axil_read(6'h04, st);
+  inj_wr_err_en = 1'b0;
+  if (!st[1]) $fatal(1, "Case 4 poll timeout: st=0x%08x rd_st=%0d wr_st=%0d coal=%0d binf=%0d",
+                     st, dut.rd_state, dut.wr_state, dut.coal_valid, dut.b_inflight);
+  if (st[0])  $fatal(1, "Case 4 busy still set after done: st=0x%08x", st);
+  if (!st[2]) $fatal(1, "Case 4 expected STATUS.error=1 on final BRESP SLVERR, got st=0x%08x", st);
+  if ((aw_cnt - aw_base) != 32 || (b_resp_idx - b_resp_base) != 32)
+   $fatal(1, "Case 4 expected AW=32 BRESP=32, got AW=%0d BRESP=%0d", aw_cnt - aw_base, b_resp_idx - b_resp_base);
+  if ((inj_wr_err_fired - wr_err_base) != 1)
+   $fatal(1, "Case 4 expected 1 injected write error, got %0d", inj_wr_err_fired - wr_err_base);
+  if (dut.rd_state != 0 || dut.wr_state != 0 || dut.coal_valid != 0 || dut.b_inflight != 0)
+   $fatal(1, "Case 4 pipelines not drained: rd=%0d wr=%0d coal=%0d binf=%0d",
+          dut.rd_state, dut.wr_state, dut.coal_valid, dut.b_inflight);
+  $display("AXI_BURST_PASS tag=err_inj_wr_last_bresp st=0x%08x wr_err_fired=%0d AW=%0d BRESP=%0d",
+           st, inj_wr_err_fired - wr_err_base, aw_cnt - aw_base, b_resp_idx - b_resp_base);
+
+  // Case 5: Next-start clears sticky error and produces 0-LSB exact output
+  for (i = 0; i < 8 * 8 * 4; i = i + 1) ddr[32'h0008_2000 + i] = 8'h55;
+  axil_write(6'h00, 32'h1);
+  st = 0;
+  for (integer poll = 0; poll < 5000 && !st[1]; poll = poll + 1) axil_read(6'h04, st);
+  if (!st[1]) $fatal(1, "Case 5 poll timeout: st=0x%08x", st);
+  if (st[2])  $fatal(1, "Case 5 sticky error not cleared on next start: st=0x%08x", st);
+  for (r = 0; r < 8; r = r + 1) for (c = 0; c < 8; c = c + 1) begin
+   i = 32'h0008_2000 + (r * 8 + c) * 4;
+   got_val = {ddr[i+3], ddr[i+2], ddr[i+1], ddr[i]};
+   g64 = gold(r, c, 8, 8);
+   if ($signed(got_val) !== g64[31:0]) $fatal(1, "Case 5 mismatch (%0d,%0d) got=%0d exp=%0d", r, c, $signed(got_val), g64[31:0]);
+  end
+  $display("AXI_BURST_PASS tag=err_clear_next_start M=8 K=8 N=8 st=0x%08x", st);
 
   $display("AXI_BURST_ALL_PASS");
   $finish;

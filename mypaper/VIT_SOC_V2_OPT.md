@@ -9,7 +9,8 @@
 ### 1.1 `gemm_axi_burst_wrapper` 架构优化
 为解决原 `gemm_axi_wrapper` 逐拍 `ARLEN=0` 读取与单 32-bit 非合并写回带来的 AXI 握手放大开销，新增 [`rtl/gemm_axi_burst_wrapper.v`](rtl/gemm_axi_burst_wrapper.v)（保持与 `0x43C00000` 寄存器空间及 `gemm_tiled_wide` 完全兼容）：
 1. **读通道 64B Cache-Line 突发预取（`ARLEN=7`, 8×64-bit）**：在内部维护双 32B/单 64B 对齐行缓存（64-byte line），对顺序步进（含 `K=197`、`K=768` 等非 64B 对齐矩阵行首跨边界拼接）实现命中单拍流式喂入，显著降低 `AR` 事务与总线等待周期。
-2. **写通道双 INT32 写合并与在途写流水（Write Coalescing + Out-of-Order/Outstanding BRESP）**：将相邻偶/奇 INT32 输出元素打包为单次 64-bit `WSTRB=8'hFF` 写事务，并支持最多 16 个在途未完成 `BRESP`（`STATUS.done` 仍严格等待全部 `BRESP` 返回后置位）。
+2. **写通道双 INT32 写合并与在途写流水（Write Coalescing + Out-of-Order/Outstanding BRESP）**：将相邻偶/奇 INT32 输出元素打包为单次 64-bit `WSTRB=8'hFF` 写事务，并支持最多 16 个在途未完成 `BRESP`（`STATUS.done` 仍严格等待全部 `BRESP` 返回且读通道空闲后置位）。
+3. **AXI 读写错误锁存（Review 修复）**：在 `R` / `B` 握手时锁存 `RRESP[1]` 或 `BRESP[1]` 至 `axi_err_sticky`，与 `core_error` 合并映射至 `STATUS.error`（bit 2），下次写 `CTRL.start` 时清除；带错误的 64B 读突发完成全部 8 beat 排空后不置位 `line_valid`，防止脏行进入行缓存。
 
 ### 1.2 XSim 消融对比（同测试平台、同真实量化向量 `deit_b0_qk` `197×64×197`）
 测试脚本：[`test_gemm_axi_burst.tcl`](test_gemm_axi_burst.tcl) / [`sim/tb_gemm_axi_burst.sv`](sim/tb_gemm_axi_burst.sv) 与基线 [`test_gemm_axi_p64.tcl`](test_gemm_axi_p64.tcl) 对照：
@@ -20,16 +21,21 @@
 | 边界：`unaligned_64B_cross` (`gemm_axi_burst_wrapper`) | `17×33×19` (`16×16×16`) | **`2,093`** | `1,382` | `1,326` | `982` | `AR=110`, `AW=179` | **1.28×**，0-LSB 一致 |
 | 真实向量：`gemm_axi_wrapper`（基线） | `197×64×197` (`32×32×64`) | `174,236` | `62,256` | `53,584` | `58,052` | `AW=38,809`（单元素） | 基线（1.00×），38,809 点 0-LSB |
 | 真实向量：`gemm_axi_burst_wrapper`（优化） | `197×64×197` (`32×32×64`) | **`98,167`** | `60,087` | `53,584` | `55,129` | **`AR=4,719`, `AW=19,797`** | **1.77× 算子级加速**；`AW` 减半 **1.96×**；38,809 点 **0-LSB 一致** |
+| 错误注入：`err_inj_rd_beat3` | `8×8×8` (`8×8×8`) | - | - | - | - | `AR=3`, `AW=32` | 第 1 笔读突发 beat 3 注入 `SLVERR`，排空后 `STATUS=0x6`（`done=1, error=1, busy=0`） |
+| 错误注入：`err_inj_wr_last_bresp` | `8×8×8` (`8×8×8`) | - | - | - | - | `AW=32`, `BRESP=32` | 第 32 笔写 `BRESP` 注入 `SLVERR`，排空后 `STATUS=0x6`（`done=1, error=1, busy=0`） |
+| 清错恢复：`err_clear_next_start` | `8×8×8` (`8×8×8`) | - | - | - | - | - | 下次启动清除 sticky error，`STATUS=0x2`，64 点 **0-LSB 一致** |
 
-> 验证命令输出：`AXI_BURST_ALL_PASS`（已核实移除调试打印后重跑通过）。
+> 验证命令输出：`AXI_BURST_ALL_PASS`（已核实移除调试打印及合入 AXI 错误锁存后重跑通过）。
 
 ### 1.3 完整 12 层 DeiT-Tiny 裸机权重打包与 C 运行时调度栈
 1. **权重/偏置与量化参数打包器**：[`vit_z7035/export_vit_runtime.py`](../vit_z7035/export_vit_runtime.py) 与单元测试 [`vit_z7035/tests/test_runtime_export.py`](../vit_z7035/tests/test_runtime_export.py)：
    - 将完整 12 层 DeiT-Tiny 量化参数与 64B 对齐张量打包为 `mypaper/build/deit_tiny_weights.bin`（**`5,994,624` bytes / `5.99 MB`**，共 **`202`** 个对齐张量，已通过 `.gitignore` 排除大二进制追踪），并自动生成 C 布局头文件 [`sw/vit_model_layout.h`](sw/vit_model_layout.h)。
-   - `python -m unittest discover -s tests -v` **10/10 全部通过**（`6.191 s`）。
+   - `python -m unittest discover -s tests -v` **11/11 全部通过**（`12.305 s`，含新增的 C 调度计数与栈占用回归测试 `test_c_runtime_dispatch_and_stack_usage`）。
 2. **ARM 裸机 12 层前向运行时**：[`sw/vit_deit_runtime.h`](sw/vit_deit_runtime.h) 与 [`sw/vit_deit_runtime.c`](sw/vit_deit_runtime.c)：
-   - 端到端编排 Patch Embed + 12 层 Transformer Block（Pre-LN → QKV → 3 头 Attention `Q@K^T` → Softmax → `A@V` → Proj + 残差 → Post-LN → FC1 + GELU → FC2 + 残差）→ 最终 LN + Cls Head，总计调度 **`110` 次 GEMM（`0x43C00000`）+ `73` 次 SFU（`0x43C10000`）**，含片内 Requantize 缩放回 `INT8` / `Q7.8` 与逐算子周期性能计数器统计。
-   - **当前检查边界**：本机 Vitis 安装目录仅带 MicroBlaze GCC（未发现 ARM `arm-none-eabi-gcc`），已使用 `microblazeel-xilinx-linux-gnu-gcc.exe -fsyntax-only -Wall -Wextra -DVIT_SYNTAX_CHECK` 完成 C 语法、结构体布局与头文件接口静态类型检查（**0 错误、0 警告**），待在 Vitis 导入 `vit_soc_v2.xsa` 创设 Zynq ARM Cortex-A9 BSP 工程后完成链接与实板运行。
+   - 端到端编排 Patch Embed（1）+ 12 层 Transformer Block（每层 QKV、3 头 `Q@K^T` 与 `A@V`、Proj、FC1、FC2 共 10 次 GEMM）+ Cls Head（1），总计调度 **`122` 次 GEMM（`0x43C00000`）+ `73` 次 SFU（`0x43C10000`）**，含片内 Requantize 缩放回 `INT8` / `Q7.8` 与逐算子周期性能计数器统计。
+   - **栈占用优化（Review 修复）**：移除注意力循环中的三个栈上局部数组（原 `3 × 197 × 64 × 4 = 151,296 B`），改为分阶段复用 `ctx->mlp_buf`（`>= 197 × 768` float）。实测 `-O2 -Wall -Wextra -Werror -DVIT_SYNTAX_CHECK -fstack-usage` 下 `vit_deit_tiny_infer` 栈占用为主机 GCC（MinGW 10.0.0）**`272` B**、MicroBlaze GCC **`128` B**（0 错误、0 警告）。
+   - **调度回归测试**：新增 [`sw/test_vit_deit_dispatch.c`](sw/test_vit_deit_dispatch.c)，在主机 GCC 下配合 `-DVIT_SYNTAX_CHECK` 模拟寄存器与全零缓冲区执行一次完整前向调度，校验返回值为 `0` 且 `gemm_calls=122`、`sfu_calls=73`。该测试仅验证调度计数与栈占用，**不验证硬件数值或板端性能**。
+   - **当前检查边界**：本机仅含主机 MinGW GCC 与 MicroBlaze GCC（未发现 ARM `arm-none-eabi-gcc`），待在 Vitis 导入 `vit_soc_v2.xsa` 创设 Zynq ARM Cortex-A9 BSP 工程后完成链接与实板运行。
 
 ---
 

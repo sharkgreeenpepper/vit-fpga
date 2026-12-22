@@ -104,6 +104,7 @@ module gemm_axi_burst_wrapper #(
  reg [31:0] reg_a_base, reg_b_base, reg_c_base;
  reg        core_done_seen;
  reg        done_sticky;
+ reg        axi_err_sticky;
 
  // Core wires
  wire        core_req_valid, core_req_sel;
@@ -158,6 +159,7 @@ module gemm_axi_burst_wrapper #(
  reg         pend_cross;
  reg [63:0]  pend_head_bytes;
  reg [2:0]   beat_idx;
+ reg         rd_burst_err;
 
  wire [31:0] rd_byte_addr = (core_req_sel ? reg_b_base : reg_a_base) + core_req_addr;
  wire [25:0] req_tag      = rd_byte_addr[31:6];
@@ -166,6 +168,7 @@ module gemm_axi_burst_wrapper #(
  wire        req_hit      = line_valid && (line_tag == req_tag);
  wire [511:0] hit_shifted = line_data >> ({req_off, 3'b000});
  wire [63:0] head_mask    = (64'd1 << {pend_head_cnt[2:0], 3'b000}) - 64'd1;
+ wire        rd_pipeline_busy = (rd_state != RD_IDLE);
 
  assign core_req_ready = (rd_state == RD_IDLE);
 
@@ -181,6 +184,7 @@ module gemm_axi_burst_wrapper #(
    pend_cross      <= 1'b0;
    pend_head_bytes <= 64'd0;
    beat_idx        <= 3'd0;
+   rd_burst_err    <= 1'b0;
    m_axi_arvalid   <= 1'b0;
    m_axi_araddr    <= 32'd0;
    m_axi_arlen     <= 8'd7;
@@ -209,6 +213,7 @@ module gemm_axi_burst_wrapper #(
        m_axi_arlen     <= 8'd7;
        m_axi_arvalid   <= 1'b1;
        beat_idx        <= 3'd0;
+       rd_burst_err    <= 1'b0;
        rd_state        <= RD_AR2;
       end else begin
        // Cache miss: fetch 64B line via 8-beat ARLEN=7 INCR burst
@@ -220,6 +225,7 @@ module gemm_axi_burst_wrapper #(
        m_axi_arlen     <= 8'd7;
        m_axi_arvalid   <= 1'b1;
        beat_idx        <= 3'd0;
+       rd_burst_err    <= 1'b0;
        rd_state        <= RD_AR;
       end
      end
@@ -236,11 +242,13 @@ module gemm_axi_burst_wrapper #(
     RD_R: begin
      if (m_axi_rvalid) begin
       line_data[{beat_idx, 6'd0} +: 64] <= m_axi_rdata;
+      if (m_axi_rresp[1]) rd_burst_err <= 1'b1;
       if (beat_idx == 3'd7) begin
        m_axi_rready <= 1'b0;
-       line_valid   <= 1'b1;
        line_tag     <= pend_tag;
        if (!pend_cross) begin
+        // Never cache a line containing SLVERR/DECERR beats
+        line_valid <= !(rd_burst_err || m_axi_rresp[1]);
         // Use combinatorial splice with final beat so we don't wait an extra cycle
         if (pend_off[5:3] == 3'd7) begin
          core_rsp_data <= m_axi_rdata >> ({pend_off[2:0], 3'b000});
@@ -251,12 +259,14 @@ module gemm_axi_burst_wrapper #(
         rd_state       <= RD_IDLE;
        end else begin
         // Cross-64B boundary: pend_off is 57..63 (always inside final beat 7 of line 0!)
+        line_valid      <= 1'b0;
         pend_head_bytes <= m_axi_rdata >> ({pend_off[2:0], 3'b000});
         pend_tag        <= pend_tag + 26'd1;
         m_axi_araddr    <= {pend_tag + 26'd1, 6'd0};
         m_axi_arlen     <= 8'd7;
         m_axi_arvalid   <= 1'b1;
         beat_idx        <= 3'd0;
+        rd_burst_err    <= 1'b0;
         rd_state        <= RD_AR2;
        end
       end else begin
@@ -276,6 +286,7 @@ module gemm_axi_burst_wrapper #(
     RD_R2: begin
      if (m_axi_rvalid) begin
       line_data[{beat_idx, 6'd0} +: 64] <= m_axi_rdata;
+      if (m_axi_rresp[1]) rd_burst_err <= 1'b1;
       if (beat_idx == 3'd0) begin
        // We already have the needed head of line 1 on beat 0! Stitch immediately, finish filling cache.
        core_rsp_data  <= (m_axi_rdata << ({pend_head_cnt[2:0], 3'b000})) | (pend_head_bytes & head_mask);
@@ -283,7 +294,7 @@ module gemm_axi_burst_wrapper #(
       end
       if (beat_idx == 3'd7) begin
        m_axi_rready <= 1'b0;
-       line_valid   <= 1'b1;
+       line_valid   <= !(rd_burst_err || m_axi_rresp[1]);
        line_tag     <= pend_tag;
        rd_state     <= RD_IDLE;
       end else begin
@@ -461,11 +472,17 @@ module gemm_axi_burst_wrapper #(
    reg_c_base     <= 32'd0;
    core_done_seen <= 1'b0;
    done_sticky    <= 1'b0;
+   axi_err_sticky <= 1'b0;
   end else begin
    core_start <= 1'b0;
 
+   if ((m_axi_rvalid && m_axi_rready && m_axi_rresp[1]) ||
+       (m_axi_bvalid && m_axi_bready && m_axi_bresp[1])) begin
+    axi_err_sticky <= 1'b1;
+   end
+
    if (core_done) core_done_seen <= 1'b1;
-   if (core_done_seen && !wr_pipeline_busy) begin
+   if (core_done_seen && !wr_pipeline_busy && !rd_pipeline_busy) begin
     done_sticky    <= 1'b1;
     core_done_seen <= 1'b0;
    end
@@ -491,7 +508,7 @@ module gemm_axi_burst_wrapper #(
     w_latched    <= 1'b0;
     s_axi_bvalid <= 1'b1;
     case (aw_addr_lat[5:2])
-     4'h0: if (w_data_lat[0]) begin core_start <= 1'b1; done_sticky <= 1'b0; core_done_seen <= 1'b0; end
+     4'h0: if (w_data_lat[0]) begin core_start <= 1'b1; done_sticky <= 1'b0; core_done_seen <= 1'b0; axi_err_sticky <= 1'b0; end
      4'h1: if (w_data_lat[1]) done_sticky <= 1'b0;
      4'h2: reg_M <= w_data_lat[15:0];
      4'h3: reg_K <= w_data_lat[15:0];
@@ -511,7 +528,7 @@ module gemm_axi_burst_wrapper #(
     s_axi_rvalid  <= 1'b1;
     case (s_axi_araddr[5:2])
      4'h0: s_axi_rdata <= 32'd0;
-     4'h1: s_axi_rdata <= {29'd0, core_error, done_sticky, (core_busy || wr_pipeline_busy)};
+     4'h1: s_axi_rdata <= {29'd0, (core_error || axi_err_sticky), done_sticky, (core_busy || wr_pipeline_busy || rd_pipeline_busy)};
      4'h2: s_axi_rdata <= {16'd0, reg_M};
      4'h3: s_axi_rdata <= {16'd0, reg_K};
      4'h4: s_axi_rdata <= {16'd0, reg_N};
