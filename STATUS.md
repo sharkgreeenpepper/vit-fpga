@@ -4,6 +4,18 @@
 
 ---
 
+## [2026-12-22] 阶段 B2：BRAM36 同步读与 3 级流水线重构突破 `200 MHz` / `51.2 GOPS`（分支 `feat/b2-bram-pipeline-fmax`）
+- 新增接口兼容核心 `mypaper/rtl/gemm_tiled_bram.v`（`a_buf`/`b_buf` 按 64b 子 bank、`c_buf` 按 32b lane bank 映射至 SDP BRAM；`BRAM -> a_s2/b_s2 -> prod_s3 -> acc_vec` 流水；消除动态地址乘除法；输出字内缓存 1 元素/周期连续吐出）。
+- 新增 XSim 测试 `mypaper/sim/tb_gemm_tiled_bram.sv` / `mypaper/test_gemm_tiled_bram.tcl`：**7 组用例全部 0-LSB 通过**（`BRAM_GEMM_ALL_PASS`；`P=64, 197×64×197`: `102,396` cyc、`P=128, 197×64×197`: `71,000` cyc）。
+- 新增 OOC 扫频 `mypaper/impl_bram_fmax.tcl`（`xc7z035ffg676-2`）：全部 4 组配置零违例收敛：
+  - `bram_p64_150m` (`64×32×64, P=64, 150 MHz`): `5,284 (3.07%)` LUT、`674` LUTMem、`34` BRAM、`130` DSP、`WNS=+0.959 ns`、`0.646 W`；
+  - `bram_p64_200m` (`64×32×64, P=64, 200 MHz`): `5,284 (3.07%)` LUT、`674` LUTMem、`34` BRAM、`130` DSP、`WNS=+0.243 ns`（`Fmax≈210.2 MHz`）、`0.804 W`；
+  - `bram_p128_150m` (`32×32×128, P=128, 150 MHz`): `9,635 (5.61%)` LUT、`1,362` LUTMem、`66` BRAM、`258` DSP、`WNS=+0.445 ns`、`1.166 W`；
+  - `bram_p128_200m` (`32×32×128, P=128, 200 MHz`): `9,641 (5.61%)` LUT、`1,362` LUTMem、`66` BRAM、`258` DSP、`WNS=+0.151 ns`（`Fmax≈206.2 MHz`, `51.2 GOPS`）、`1.531 W`。
+- 归档报告：`mypaper/PHASE_B2_BRAM_FMAX.md`（并如实记录每 lane 推断 2 个 DSP48E1 的待优化项，留作 B3 合并 `MREG+PREG` 减半）。
+
+---
+
 ## [2026-12-22] 阶段 B1：消除二次量化真双区间纯移位 PTQ（50k Top-1 仅 -0.06%）与质数维度零填充突发消融（分支 `feat/b1-quant-and-prime-burst`）
 - **Track B1-A（算法—硬件协同与 PR #6 Review 补实验）**：
   - 局部 MSE 实验提示二次量化是朴素 `twin_int8` 退化的可能原因（`k=1` 处 `A@V` MSE 放大 **3.1×**）。
