@@ -399,7 +399,8 @@ module gemm_sfu_fused_wrapper #(
  reg                sm_start_pulse;
 
  wire [15:0] sm_local_row_full = rq2_row - sm_tile_row_base;
- wire        sm_next_tile_hit  = sm_tile_active && (rq2_row >= (sm_tile_row_base + {8'd0, reg_tm}));
+ wire [16:0] sm_next_tile_row  = {1'b0, sm_tile_row_base} + {9'd0, reg_tm};
+ wire        sm_next_tile_hit  = sm_tile_active && ({1'b0, rq2_row} >= sm_next_tile_row);
  wire        sm_accept_pix     = (reg_fuse_mode == 2'd2) && (sm_state == SM_COLLECT) && !sm_next_tile_hit;
  wire        rb_we             = sm_accept_pix && rq2_vld;
  wire [TM_BITS+7:0] rb_waddr   = {sm_tile_active ? sm_local_row_full[TM_BITS-1:0] : {TM_BITS{1'b0}}, rq2_col[7:0]};
@@ -838,8 +839,11 @@ module gemm_sfu_fused_wrapper #(
     core_done_seen <= 1'b0;
     fuse_done_seen <= 1'b0;
     axi_err_sticky <= 1'b0;
-    if ((reg_fuse_mode > 2'd2) ||
-        (reg_fuse_mode == 2'd2 && (reg_N == 16'd0 || reg_N > MAX_SFU_LEN[15:0] || reg_tm == 8'd0 || reg_tm > MAX_TM[7:0]))) begin
+    if (reg_M == 16'd0 || reg_K == 16'd0 || reg_N == 16'd0 ||
+        reg_tm == 8'd0 || reg_tk == 8'd0 || reg_tn == 8'd0 ||
+        reg_tm > MAX_TM[7:0] || reg_tk > MAX_TK[7:0] || reg_tn > MAX_TN[7:0] ||
+        reg_fuse_mode > 2'd2 ||
+        (reg_fuse_mode == 2'd2 && reg_N > MAX_SFU_LEN[15:0])) begin
      param_err   <= 1'b1;
      done_sticky <= 1'b1;
      active_job  <= 1'b0;

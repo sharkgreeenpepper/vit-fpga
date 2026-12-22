@@ -55,6 +55,25 @@ module tb_gemm_sfu_fused;
  localparam [31:0] C_BASE = 32'h0002_0000;
 
  integer ar_cnt = 0, aw_cnt = 0, wr_bytes = 0, rd_bytes = 0;
+ reg     e2e_run = 1'b0;
+ integer e2e_cyc = 0;
+ string  hex_dir = "";
+
+ always @(posedge clk) begin
+  if (!rstn) begin
+   e2e_run <= 1'b0;
+   e2e_cyc <= 0;
+  end else if (dut.host_start) begin
+   e2e_run <= 1'b1;
+   e2e_cyc <= 1;
+  end else if (e2e_run) begin
+   if (dut.done_sticky) begin
+    e2e_run <= 1'b0;
+   end else begin
+    e2e_cyc <= e2e_cyc + 1;
+   end
+  end
+ end
 
  // AXI4-Full read burst responder
  reg        rd_act = 0;
@@ -101,7 +120,7 @@ module tb_gemm_sfu_fused;
  reg [63:0] w_lat = 0; reg [7:0] ws_lat = 0;
  reg [31:0] fa; reg [63:0] fd; reg [7:0] fs;
  reg [4:0]  b_q = 0;
- integer    wb;
+ integer    wb, wb_inc;
  always @(posedge clk) begin
   if (!rstn) begin
    aw_pend <= 0; w_pend <= 0; b_q <= 0; m_bvalid <= 0; m_awready <= 1; m_wready <= 1;
@@ -112,12 +131,14 @@ module tb_gemm_sfu_fused;
     fa = aw_pend ? aw_lat : m_awaddr;
     fd = w_pend  ? w_lat  : m_wdata;
     fs = w_pend  ? ws_lat : m_wstrb;
+    wb_inc = 0;
     for (wb = 0; wb < 8; wb = wb + 1) begin
      if (fs[wb]) begin
       ddr[fa + wb] <= fd[8*wb +: 8];
-      wr_bytes     <= wr_bytes + 1;
+      wb_inc = wb_inc + 1;
      end
     end
+    wr_bytes  <= wr_bytes + wb_inc;
     aw_cnt    <= aw_cnt + 1;
     aw_pend   <= 0; w_pend <= 0;
     m_awready <= 1; m_wready <= 1;
@@ -182,21 +203,55 @@ module tb_gemm_sfu_fused;
   integer v; begin v = ((idx * 29 + 11) % 255) - 127; bv = v[7:0]; end
  endfunction
 
+ task check_illegal(
+  input string tag,
+  input integer fmode,
+  input integer m, input integer k, input integer n,
+  input integer tm, input integer tk, input integer tn
+ );
+  reg [31:0] st;
+  begin
+   axil_wr(7'h08, m);
+   axil_wr(7'h0C, k);
+   axil_wr(7'h10, n);
+   axil_wr(7'h14, tm | (tk << 8) | (tn << 16));
+   axil_wr(7'h18, A_BASE);
+   axil_wr(7'h1C, B_BASE);
+   axil_wr(7'h20, C_BASE);
+   axil_wr(7'h40, fmode);
+   axil_wr(7'h44, 32'sd32);
+   axil_wr(7'h48, 10);
+   axil_wr(7'h00, 32'd1);
+   repeat(20) @(posedge clk);
+   axil_rd(7'h04, st);
+   if (st !== 32'h6)
+    $fatal(1, "%0s expected STATUS=0x6 got=0x%0h (core_busy=%0d sfu_busy=%0d)", tag, st, dut.core_busy, dut.sfu_busy);
+   if (dut.core_busy || dut.sfu_busy)
+    $fatal(1, "%0s expected idle core/sfu after reject (core_busy=%0d sfu_busy=%0d)", tag, dut.core_busy, dut.sfu_busy);
+   $display("FUSED_PASS tag=%0s mode=%0d st=0x%0h (rejected_cleanly)", tag, fmode, st);
+  end
+ endtask
+
  task run_case(
-  input [191:0] tag,
+  input string tag,
   input integer fmode,
   input integer m, input integer k, input integer n,
   input integer tm, input integer tk, input integer tn,
   input signed [31:0] rq_m, input integer rq_s,
-  input [1023:0] hex_path
+  input string hex_name
  );
   integer i, r, c, q, t, cyc_total, f_elems;
   reg [31:0] st, c_lo;
   reg signed [63:0] acc;
   reg [15:0] got16;
   reg signed [31:0] got32;
+  string full_path;
   begin
-   if (fmode != 0) $readmemh(hex_path, gold16, 0, m*n - 1);
+   if (fmode != 0) begin
+    if (hex_dir.len() > 0) full_path = {hex_dir, "/", hex_name};
+    else                   full_path = hex_name;
+    $readmemh(full_path, gold16, 0, m*n - 1);
+   end
    for (i = 0; i < m*k; i = i + 1) ddr[A_BASE + i] = av(i);
    for (i = 0; i < k*n; i = i + 1) ddr[B_BASE + i] = bv(i);
    for (i = 0; i < m*n*4; i = i + 1) ddr[C_BASE + i] = 8'hA5;
@@ -252,23 +307,44 @@ module tb_gemm_sfu_fused;
      $fatal(1, "%0s f_elems mismatch: got=%0d exp=%0d", tag, f_elems, m*n);
    end
 
-   $display("FUSED_PASS tag=%0s mode=%0d MxKxN=%0dx%0dx%0d core_cyc=%0d ar=%0d aw=%0d rdB=%0d wrB=%0d fuse_elems=%0d",
-            tag, fmode, m, k, n, cyc_total, ar_cnt, aw_cnt, rd_bytes, wr_bytes, f_elems);
+   $display("FUSED_PASS tag=%0s mode=%0d MxKxN=%0dx%0dx%0d core_cyc=%0d e2e_cyc=%0d ar=%0d aw=%0d rdB=%0d wrB=%0d fuse_elems=%0d",
+            tag, fmode, m, k, n, cyc_total, e2e_cyc, ar_cnt, aw_cnt, rd_bytes, wr_bytes, f_elems);
   end
  endtask
 
  initial begin
+  void'($value$plusargs("HEX_DIR=%s", hex_dir));
   // Wait past Xilinx unisims_ver glbl.GSR (100 ns) before releasing rstn
   repeat(25) @(negedge clk); rstn = 1'b1;
+
+  // [P2] Directed 17-bit Softmax tile-boundary wraparound regression (M=65535, base=65472, TM=64)
+  force dut.sm_tile_active   = 1'b1;
+  force dut.sm_tile_row_base = 16'd65472;
+  force dut.rq2_row          = 16'd65472;
+  force dut.reg_tm           = 8'd64;
+  #1;
+  if (dut.sm_next_tile_hit !== 1'b0)
+   $fatal(1, "edge_sm_17bit_wrap failed: sm_next_tile_hit=%b exp=0", dut.sm_next_tile_hit);
+  release dut.sm_tile_active;
+  release dut.sm_tile_row_base;
+  release dut.rq2_row;
+  release dut.reg_tm;
+  #1;
+  $display("FUSED_PASS tag=edge_sm_17bit_wrap sm_next_tile_hit=0");
+
   run_case("m0_gemm_197x64x197", 0, 197, 64, 197, 64, 32, 64, 32'sd256, 8, "");
-  run_case("m1_gelu_64x64x192",  1,  64, 64, 192, 64, 32, 64, 32'sd32, 10,
-           "C:/Users/holly/Desktop/BaiduSyncdisk/research/big/project/mypaper/sim/fused_m1_64x64x192_gold.hex");
-  run_case("m1_gelu_197x64x197", 1, 197, 64, 197, 64, 32, 64, 32'sd32, 10,
-           "C:/Users/holly/Desktop/BaiduSyncdisk/research/big/project/mypaper/sim/fused_m1_197x64x197_gold.hex");
-  run_case("m2_sm_70x32x197",    2,  70, 32, 197, 64, 32, 64, 32'sd40, 10,
-           "C:/Users/holly/Desktop/BaiduSyncdisk/research/big/project/mypaper/sim/fused_m2_70x32x197_gold.hex");
-  run_case("m2_sm_197x64x197",   2, 197, 64, 197, 64, 32, 64, 32'sd40, 10,
-           "C:/Users/holly/Desktop/BaiduSyncdisk/research/big/project/mypaper/sim/fused_m2_197x64x197_gold.hex");
+
+  // [P1] Illegal parameter rejection + immediate legal recovery in mode=1
+  check_illegal("err_mode1_k0", 1, 1, 0, 1, 64, 32, 64);
+  run_case("m1_gelu_64x64x192",  1,  64, 64, 192, 64, 32, 64, 32'sd32, 10, "fused_m1_64x64x192_gold.hex");
+  run_case("m1_gelu_197x64x197", 1, 197, 64, 197, 64, 32, 64, 32'sd32, 10, "fused_m1_197x64x197_gold.hex");
+
+  // [P1] Illegal parameter rejection (K=0 and N>256) + immediate legal recovery in mode=2
+  check_illegal("err_mode2_k0",   2, 1, 0,   1, 64, 32, 64);
+  check_illegal("err_mode2_n257", 2, 1, 1, 257, 64, 32, 64);
+  run_case("m2_sm_70x32x197",    2,  70, 32, 197, 64, 32, 64, 32'sd40, 10, "fused_m2_70x32x197_gold.hex");
+  run_case("m2_sm_197x64x197",   2, 197, 64, 197, 64, 32, 64, 32'sd40, 10, "fused_m2_197x64x197_gold.hex");
+
   $display("FUSED_ALL_PASS");
   $finish;
  end
