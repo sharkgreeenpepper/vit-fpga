@@ -4,6 +4,20 @@
 
 ---
 
+## [2026-12-22] 全量 ImageNet-1k（50,000 张）4 模式 Top-1/Top-5 实测完成（分支 `feat/imagenet-1k-eval`）
+- **评测管线向量化与 0-LSB 校验（`vit_z7035/eval_imagenet.py`）**：
+  - 实现纯 PyTorch 向量化定点 SFU（65,536 项预计算 0-LSB `GELU` 查表 + `int64` 精确 `Softmax`/`LayerNorm`），与 `sfu_fixed.py` 逐位对比 **0-LSB 完全一致**；实现逐样本动态量化与交错多进程分片（`--num-shards` / `--shard-idx`），单次 JPEG 解码同步跑完 4 模式，自检通过（`FP32` `B1Err=3.161e-06`、`B2Err=3.039e-06`、INT8 `B1vsB2=0.0e+00`）。
+  - `python -m unittest discover -s tests -v` **11/11 通过**（`7.973 s`）。
+- **50,000 张完整验证集实测结果**（`timm/deit_tiny_patch16_224.fb_in1k`，`crop_pct=0.875`，4 分片并行总墙钟 `4,045.2 s`，汇总于 `vit_z7035/imagenet_eval_50k.json`）：
+  - `fp32`: **Top-1=`72.14%` (`36,069/50,000`) | Top-5=`91.13%` (`45,564/50,000`)**；
+  - `uniform_int8`: **Top-1=`71.84%` (`35,921/50,000`, `-0.30%`) | Top-5=`90.88%` (`45,441/50,000`, `-0.25%`)**；
+  - `twin_int8`: **Top-1=`71.71%` (`35,854/50,000`, `-0.43%`) | Top-5=`90.85%` (`45,423/50,000`, `-0.28%`)**；
+  - `twin_int8_hw_sfu`: **Top-1=`71.66%` (`35,829/50,000`, `-0.48%`) | Top-5=`90.87%` (`45,435/50,000`, `-0.26%`)**。
+- **关键科学发现**：定点硬件 SFU（0-LSB）相对浮点非线性（`twin_int8`）仅带来 `-0.05%` Top-1 / `+0.02%` Top-5 变化，基本无损；而未经校准阈值搜索的固定 `t=amax/8` `twin_int8` 虽大幅提升局部 SQNR，但在逐样本动态缩放全量评测上略低于 `uniform_int8`（`-0.13%` Top-1），已在报告 `mypaper/IMAGENET_ACCURACY_EVAL.md` 中如实归档分析。
+- **`.gitignore` 补充**：同步保留用户新增的 `/vit_z7035/datasets/`、`*.tar`、`*.parquet` 忽略规则。
+
+---
+
 ## [2026-12-13] AXI4 突发与写合并优化、12 层裸机运行时、`P=128`/大瓦片评估与 `vit_soc_v2` 全系统集成（分支 `feat/burst-bram-p128-and-e2e-runtime`）
 - **选项 1：AXI4 突发缓存 + 写合并 & 12 层裸机软件栈**：
   - 新增 `mypaper/rtl/gemm_axi_burst_wrapper.v`（64B `ARLEN=7` 读行缓存预取 + 双 INT32 64-bit `WSTRB=8'hFF` 写合并 + 最多 16 个在途 `BRESP`，寄存器接口与 `0x43C00000` 完全兼容）及 `mypaper/sim/tb_gemm_axi_burst.sv`、`mypaper/test_gemm_axi_burst.tcl`。
