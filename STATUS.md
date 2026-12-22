@@ -4,6 +4,20 @@
 
 ---
 
+## [2026-12-22] 阶段 B1：消除二次量化真双区间纯移位 PTQ（50k Top-1 仅 -0.06%）与质数维度零填充突发消融（分支 `feat/b1-quant-and-prime-burst`）
+- **Track B1-A（算法—硬件协同突破）**：
+  - 定位出朴素 `twin_int8` 退化根源：反量化后再次被 `_gemm_dynamic_b` 统一量化造成**二次量化误差**（`k=1` 处 `A@V` MSE 放大 **3.1×**）。
+  - 在 `vit_z7035/eval_imagenet.py` 实现零二次量化双子矩阵纯移位模式 `p2twin_int8_hw_sfu` 与对称 `uniform_int8_hw_sfu`；128 张无标签图片校准得纯移位向量 **`4,4,3,3,3,4,4,4,4,4,4,4`**（零乘法），12 层 Attention MSE 较 `k=0` 骤降 **23×–158×**。
+  - 全量 **50,000 张 ImageNet-1k** 实测（更新 6 模式总表 `vit_z7035/imagenet_eval_50k.json`）：
+    - `uniform_int8_hw_sfu`：**`71.89% / 90.87%`**（`35,943/50,000`，相对 FP32 `-0.25%` Top-1 / `-0.26%` Top-5）；
+    - **`p2twin_int8_hw_sfu`**：**`72.08% / 91.07%`**（`36,038/50,000`，**相对 FP32 仅 `-0.06%` Top-1 / `-0.06%` Top-5**，较二次量化版 `71.66%` 暴涨 **`+0.42%`**！）。
+- **Track B1-B（质数维度突发消融与精确代价建模）**：
+  - 新增 `mypaper/sim/tb_prime_burst_ablation.sv` 与 `mypaper/test_prime_burst_ablation.tcl`（`RD_LAT=4, WR_LAT=2, P=64`），输出 `PRIME_ABL_ALL_PASS`（全有效元素 0-LSB 一致）：`zero_pad_burst` 较 `no_pad_single` 加速 **`2.60×` (`T=197`) / `2.66×` (`T=257`) / `2.79×` (`T=577`)**，较 `pad64_burst` 加速 **`1.33× / 1.25× / 1.11×`**，且 `T=257` 取得 4 方案最低总 DDR 流量（`763,272 B`）。
+  - 扩展 `vit_z7035/cost_model.py` 新增 `predict_axi_burst_metrics` 与 `validate_against_prime_burst_xsim`：9 组突发用例 **`AR_tx` 误差 `0.00%`**、**`AW_tx` 误差 `0.00%`**、**周期平均误差 `0.53%`**（最大 `1.37%`）；`unittest` **11/11 通过**（`7.801 s`）。
+  - 归档中文报告：`mypaper/PHASE_B1_ABLATION.md`。
+
+---
+
 ## [2026-12-22] 全量 ImageNet-1k（50,000 张）4 模式 Top-1/Top-5 实测完成（分支 `feat/imagenet-1k-eval`）
 - **评测管线向量化与 0-LSB 校验（`vit_z7035/eval_imagenet.py`）**：
   - 实现纯 PyTorch 向量化定点 SFU（65,536 项预计算 0-LSB `GELU` 查表 + `int64` 精确 `Softmax`/`LayerNorm`），与 `sfu_fixed.py` 逐位对比 **0-LSB 完全一致**；实现逐样本动态量化与交错多进程分片（`--num-shards` / `--shard-idx`），单次 JPEG 解码同步跑完 4 模式，自检通过（`FP32` `B1Err=3.161e-06`、`B2Err=3.039e-06`、INT8 `B1vsB2=0.0e+00`）。

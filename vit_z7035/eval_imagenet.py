@@ -148,12 +148,12 @@ def _quant_sym_int8_batched(x: torch.Tensor, per_sample: bool = True) -> Tuple[t
     return q, scale
 
 
-def _quant_twin_softmax_dequant_batched(probs: torch.Tensor) -> torch.Tensor:
+def _quant_twin_softmax_dequant_batched(probs: torch.Tensor, shift_k: int = 3) -> torch.Tensor:
     dims = tuple(range(1, probs.ndim))
     amax = probs.amax(dim=dims, keepdim=True)
     zero_mask = amax <= 1e-12
     safe_amax = torch.where(zero_mask, torch.ones_like(amax), amax)
-    t = safe_amax * 0.125
+    t = safe_amax * float(2.0 ** (-shift_k))
     s_low = torch.where(t > 1e-12, t * (1.0 / 127.0), torch.full_like(t, 1e-12))
     s_high = safe_amax * (1.0 / 127.0)
     q_low = torch.clamp(torch.round(probs / s_low), 0.0, 127.0)
@@ -220,9 +220,53 @@ def _gemm_dynamic_b(a: torch.Tensor, b: torch.Tensor, mode: str) -> torch.Tensor
     return acc * sa * sb
 
 
+def _gemm_twin_softmax_dynamic_b(probs: torch.Tensor, vh: torch.Tensor, shift_k: int) -> torch.Tensor:
+    """TRUE dual-range Twin-Uniform A@V (zero double-quantization):
+    splits probs at power-of-2 threshold t = amax / 2^shift_k into Q_low and Q_high sub-GEMMs,
+    accumulating (Q_low @ Q_V) * s_low + (Q_high @ Q_V) * s_high directly.
+    """
+    if shift_k == 0:
+        return _gemm_dynamic_b(probs, vh, "uniform_int8")
+    dims = tuple(range(1, probs.ndim))
+    amax = probs.amax(dim=dims, keepdim=True)
+    zero_mask = amax <= 1e-12
+    safe_amax = torch.where(zero_mask, torch.ones_like(amax), amax)
+    t = safe_amax * float(2.0 ** (-shift_k))
+    s_low = torch.where(t > 1e-12, t * (1.0 / 127.0), torch.full_like(t, 1e-12))
+    s_high = safe_amax * (1.0 / 127.0)
+    low_mask = probs <= t
+    q_low = torch.where(low_mask, torch.clamp(torch.round(probs / s_low), 0.0, 127.0), torch.zeros_like(probs))
+    q_high = torch.where(~low_mask, torch.clamp(torch.round(probs / s_high), 0.0, 127.0), torch.zeros_like(probs))
+    qv, sv = _quant_sym_int8_batched(vh, per_sample=True)
+    out = (torch.bmm(q_low, qv) * s_low + torch.bmm(q_high, qv) * s_high) * sv
+    return torch.where(zero_mask, torch.zeros_like(out), out)
+
+
+def _gemm_twin_gelu_static_w(ghw: torch.Tensor, key: str, pw: PreparedWeights) -> torch.Tensor:
+    """TRUE dual-range Twin-Uniform Post-GELU FC2 GEMM (zero double-quantization):
+    splits asymmetric Post-GELU at 0 into negative and positive INT8 sub-GEMMs directly.
+    """
+    dims = tuple(range(1, ghw.ndim))
+    neg = torch.clamp(ghw, max=0.0)
+    pos = torch.clamp(ghw, min=0.0)
+    nmax = neg.abs().amax(dim=dims, keepdim=True)
+    pmax = pos.amax(dim=dims, keepdim=True)
+    s_neg = torch.where(nmax > 1e-12, nmax * (1.0 / 127.0), torch.full_like(nmax, 1.0 / 127.0))
+    s_pos = torch.where(pmax > 1e-12, pmax * (1.0 / 127.0), torch.full_like(pmax, 1.0 / 127.0))
+    q_neg = torch.clamp(torch.round(neg / s_neg), -127.0, 0.0)
+    q_pos = torch.clamp(torch.round(pos / s_pos), 0.0, 127.0)
+    qb = pw.qb[key]
+    sb = pw.sb[key].unsqueeze(0) if ghw.ndim == 3 else pw.sb[key]
+    return ((q_neg @ qb) * s_neg + (q_pos @ qb) * s_pos) * sb
+
+
 @torch.no_grad()
-def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mode: str = "fp32") -> torch.Tensor:
-    assert mode in ("fp32", "uniform_int8", "twin_int8", "twin_int8_hw_sfu")
+def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mode: str = "fp32",
+                                p2_shifts: Optional[List[int]] = None) -> torch.Tensor:
+    assert mode in ("fp32", "uniform_int8", "uniform_int8_hw_sfu", "twin_int8", "twin_int8_hw_sfu", "p2twin_int8_hw_sfu")
+    if mode == "p2twin_int8_hw_sfu":
+        assert p2_shifts is not None and len(p2_shifts) == 12, "p2twin_int8_hw_sfu requires 12 per-block shifts"
+    use_hw_sfu = mode in ("uniform_int8_hw_sfu", "twin_int8_hw_sfu", "p2twin_int8_hw_sfu")
     w = pw.w
     luts = pw.luts
     B = img_nchw.shape[0]
@@ -233,7 +277,7 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
     x = torch.cat([cls, x], dim=1) + w["pos_embed"].unsqueeze(0)
 
     def run_ln(inp: torch.Tensor, g_key: str, b_key: str) -> torch.Tensor:
-        if mode == "twin_int8_hw_sfu":
+        if use_hw_sfu:
             xq = float_to_q78_i64(inp)
             yq = sfu_layernorm_q78_torch(xq, pw.q78_g[g_key], pw.q78_b[b_key])
             return yq.to(torch.float32) / np.float32(Q_SCALE)
@@ -260,12 +304,22 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
                 probs = scores.softmax(dim=-1)
                 qp, sp = _quant_sym_int8_batched(probs, per_sample=True)
                 probs = qp * sp
-            elif mode == "twin_int8":
-                probs = _quant_twin_softmax_dequant_batched(scores.softmax(dim=-1))
-            else:
+            elif mode == "uniform_int8_hw_sfu":
                 phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
                 phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
-                probs = _quant_twin_softmax_dequant_batched(phw)
+                qp, sp = _quant_sym_int8_batched(phw, per_sample=True)
+                probs = qp * sp
+            elif mode == "twin_int8":
+                probs = _quant_twin_softmax_dequant_batched(scores.softmax(dim=-1), shift_k=3)
+            elif mode == "twin_int8_hw_sfu":
+                phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
+                phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
+                probs = _quant_twin_softmax_dequant_batched(phw, shift_k=3)
+            else:  # p2twin_int8_hw_sfu: TRUE dual-range power-of-2 shift split + 0-LSB HW SFU
+                phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
+                phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
+                heads.append(_gemm_twin_softmax_dynamic_b(phw, vh, shift_k=p2_shifts[l]))
+                continue
             heads.append(_gemm_dynamic_b(probs, vh, mode))
 
         attn_cat = torch.cat(heads, dim=-1)
@@ -275,19 +329,98 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
         h1 = _gemm_static_w(xn2, p + "fc1_w", pw, mode) + w[p + "fc1_b"]
         if mode == "fp32":
             g1 = F.gelu(h1)
+            x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
         elif mode == "uniform_int8":
             g1 = F.gelu(h1)
             qg, sg = _quant_sym_int8_batched(g1, per_sample=True)
             g1 = qg * sg
+            x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
+        elif mode == "uniform_int8_hw_sfu":
+            ghw = sfu_gelu_q78_f32_torch(h1, luts)
+            qg, sg = _quant_sym_int8_batched(ghw, per_sample=True)
+            g1 = qg * sg
+            x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
         elif mode == "twin_int8":
             g1 = _quant_twin_gelu_dequant_batched(F.gelu(h1))
-        else:
+            x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
+        elif mode == "twin_int8_hw_sfu":
             ghw = sfu_gelu_q78_f32_torch(h1, luts)
             g1 = _quant_twin_gelu_dequant_batched(ghw)
-        x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
+            x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
+        else:  # p2twin_int8_hw_sfu: TRUE dual-range Post-GELU sub-GEMM
+            ghw = sfu_gelu_q78_f32_torch(h1, luts)
+            x = x + _gemm_twin_gelu_static_w(ghw, p + "fc2_w", pw) + w[p + "fc2_b"]
 
     x = run_ln(x, "norm_g", "norm_b")
     return _gemm_static_w(x[:, 0, :], "head_w", pw, mode) + w["head_b"]
+
+
+@torch.no_grad()
+def calibrate_p2_shifts(ds, pw: PreparedWeights, num_samples: int = 128,
+                        batch_size: int = 32, candidates: Tuple[int, ...] = (0, 1, 2, 3, 4, 5)) -> List[int]:
+    """Calibrate per-block power-of-2 Softmax split shift k_l (t = amax / 2^k_l, k=0 == uniform [0,amax])
+    on an unlabeled strided subset by minimizing per-block Attention output MSE vs FP32.
+    """
+    stride = max(1, len(ds) // num_samples)
+    calib_idx = list(range(0, len(ds), stride))[:num_samples]
+    sub = torch.utils.data.Subset(ds, calib_idx)
+    loader = torch.utils.data.DataLoader(sub, batch_size=batch_size, shuffle=False, num_workers=0)
+
+    w = pw.w
+    luts = pw.luts
+    scale_qk = float(64.0 ** -0.5)
+    all_imgs = torch.cat([imgs for imgs, _ in loader], dim=0).to(pw.device)
+    B = all_imgs.shape[0]
+    print(f"[calib-p2] Calibrating 12-layer power-of-2 Softmax shift on {B} unlabeled images over k in {candidates}...", flush=True)
+
+    patches = all_imgs.reshape(B, 3, 14, 16, 14, 16).permute(0, 2, 4, 1, 3, 5).reshape(B, 196, 768)
+    x_fp = patches @ w["patch_w"] + w["patch_b"]
+    cls = w["cls_token"].unsqueeze(0).expand(B, -1, -1)
+    x_fp = torch.cat([cls, x_fp], dim=1) + w["pos_embed"].unsqueeze(0)
+
+    best_shifts: List[int] = []
+    for l in range(12):
+        p = f"b{l}."
+        xn = F.layer_norm(x_fp, (192,), w[p + "n1_g"], w[p + "n1_b"], eps=1e-6)
+        qkv = xn @ w[p + "qkv_w"] + w[p + "qkv_b"]
+        q = qkv[:, :, 0:192].reshape(B, 197, 3, 64)
+        k = qkv[:, :, 192:384].reshape(B, 197, 3, 64)
+        v = qkv[:, :, 384:576].reshape(B, 197, 3, 64)
+
+        # Compute FP32 reference attn outputs and HW-SFU probabilities per head
+        ref_heads = []
+        hw_probs = []
+        vh_list = []
+        for h in range(3):
+            qh = q[:, :, h, :]
+            kh_t = k[:, :, h, :].transpose(-2, -1)
+            vh = v[:, :, h, :]
+            sc = torch.bmm(qh, kh_t) * scale_qk
+            ref_heads.append(torch.bmm(sc.softmax(dim=-1), vh))
+            phw = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(sc), luts).to(torch.float32) / np.float32(SOFTMAX_SCALE)
+            hw_probs.append(phw)
+            vh_list.append(vh)
+
+        mse_by_k = {}
+        for kc in candidates:
+            tot_mse = 0.0
+            for h in range(3):
+                out_q = _gemm_twin_softmax_dynamic_b(hw_probs[h], vh_list[h], shift_k=kc)
+                tot_mse += float(torch.mean((out_q - ref_heads[h]) ** 2).item())
+            mse_by_k[kc] = tot_mse / 3.0
+
+        best_k = min(mse_by_k, key=mse_by_k.get)
+        best_shifts.append(best_k)
+        mse_str = " ".join(f"k={kc}:{mse_by_k[kc]:.2e}" for kc in candidates)
+        print(f"  block {l:2d}: best_k={best_k} ({mse_str})", flush=True)
+
+        # Advance x_fp
+        x_fp = x_fp + torch.cat(ref_heads, dim=-1) @ w[p + "proj_w"] + w[p + "proj_b"]
+        xn2 = F.layer_norm(x_fp, (192,), w[p + "n2_g"], w[p + "n2_b"], eps=1e-6)
+        x_fp = x_fp + F.gelu(xn2 @ w[p + "fc1_w"] + w[p + "fc1_b"]) @ w[p + "fc2_w"] + w[p + "fc2_b"]
+
+    print(f"[calib-p2] Calibrated shifts: {','.join(str(k) for k in best_shifts)}", flush=True)
+    return best_shifts
 
 
 def forward_deit_batch(img_nchw: torch.Tensor, npz_weights: Dict[str, np.ndarray],
@@ -381,6 +514,17 @@ def evaluate_dataset(args) -> None:
     else:
         ds = datasets.ImageFolder(args.data_dir, transform=tfm)
 
+    p2_shifts: Optional[List[int]] = None
+    if args.p2_shifts:
+        p2_shifts = [int(v.strip()) for v in args.p2_shifts.split(",")]
+        assert len(p2_shifts) == 12
+    elif args.calib_p2_samples > 0:
+        p2_shifts = calibrate_p2_shifts(ds, pw, num_samples=args.calib_p2_samples, batch_size=min(32, args.batch_size))
+        if args.calib_only:
+            return
+    elif "p2twin_int8_hw_sfu" in args.modes:
+        raise ValueError("p2twin_int8_hw_sfu requires --p2-shifts or --calib-p2-samples")
+
     total_available = len(ds)
     if args.max_samples and args.max_samples < len(ds):
         indices = list(range(args.calib_samples, min(len(ds), args.calib_samples + args.max_samples)))
@@ -416,7 +560,7 @@ def evaluate_dataset(args) -> None:
         exp_t = targets_d.view(-1, 1)
         for m in modes:
             tm0 = time.time()
-            logits = forward_deit_batch_prepared(imgs, pw, mode=m)
+            logits = forward_deit_batch_prepared(imgs, pw, mode=m, p2_shifts=p2_shifts)
             _, pred = logits.topk(5, dim=1, largest=True, sorted=True)
             correct = pred.eq(exp_t.expand_as(pred))
             top1[m] += int(correct[:, :1].sum().item())
@@ -442,6 +586,7 @@ def evaluate_dataset(args) -> None:
         "shard_idx": args.shard_idx,
         "crop_pct": args.crop_pct,
         "batch_size": args.batch_size,
+        "p2_shifts": p2_shifts,
         "device": str(dev),
         "wall_seconds": round(wall_s, 2),
         "modes": {},
@@ -491,6 +636,9 @@ def main():
     ap.add_argument("--crop-pct", type=float, default=0.875)
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--modes", nargs="+", default=["fp32", "uniform_int8", "twin_int8", "twin_int8_hw_sfu"])
+    ap.add_argument("--calib-p2-samples", type=int, default=0, help="Unlabeled calibration images for p2twin shifts")
+    ap.add_argument("--calib-only", action="store_true", help="Exit after printing calibrated --p2-shifts")
+    ap.add_argument("--p2-shifts", type=str, default=None, help="Comma-separated 12 power-of-2 Softmax shift integers")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
