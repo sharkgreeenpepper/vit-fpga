@@ -139,6 +139,14 @@ module gemm_tiled_bram #(
  wire [15:0] rsp_bytes_a = (rsp_rem_a >= BEAT_BYTES[15:0]) ? BEAT_BYTES[15:0] : rsp_rem_a;
  wire [15:0] rsp_bytes_b = (rsp_rem_b >= BEAT_BYTES[15:0]) ? BEAT_BYTES[15:0] : rsp_rem_b;
 
+ // 17-bit tile advance & boundary checks (prevents 16-bit wraparound e.g. 65504 + 32 -> 0)
+ wire [16:0] ld_k_next    = {1'b0, ld_k0} + {1'b0, rTK};
+ wire [16:0] ld_n_next    = {1'b0, ld_n0} + {1'b0, rTN};
+ wire [16:0] ld_m_next    = {1'b0, ld_m0} + {1'b0, rTM};
+ wire        ld_is_last_k = (ld_k_next >= {1'b0, rK});
+ wire        ld_is_last_n = (ld_n_next >= {1'b0, rN});
+ wire        ld_is_last_m = (ld_m_next >= {1'b0, rM});
+
  // ============================
  // 2. COMPUTE + DRAIN FSM
  // ============================
@@ -462,21 +470,21 @@ module gemm_tiled_bram #(
          bank_neff[ld_bank]      <= ld_neff;
          bank_ngeff[ld_bank]     <= (ld_neff + P[15:0] - 16'd1) >> P_BITS;
          bank_first_k[ld_bank]   <= (ld_k0 == 16'd0);
-         bank_last_k[ld_bank]    <= (ld_k0 + rTK >= rK);
-         bank_last_tile[ld_bank] <= (ld_m0 + rTM >= rM) && (ld_n0 + rTN >= rN) && (ld_k0 + rTK >= rK);
+         bank_last_k[ld_bank]    <= ld_is_last_k;
+         bank_last_tile[ld_bank] <= ld_is_last_m && ld_is_last_n && ld_is_last_k;
 
          ld_bank <= ~ld_bank;
-         if (ld_k0 + rTK < rK) begin
-          ld_k0    <= ld_k0 + rTK;
+         if (!ld_is_last_k) begin
+          ld_k0    <= ld_k_next[15:0];
           ld_state <= L_WAIT;
-         end else if (ld_n0 + rTN < rN) begin
+         end else if (!ld_is_last_n) begin
           ld_k0    <= 16'd0;
-          ld_n0    <= ld_n0 + rTN;
+          ld_n0    <= ld_n_next[15:0];
           ld_state <= L_WAIT;
-         end else if (ld_m0 + rTM < rM) begin
+         end else if (!ld_is_last_m) begin
           ld_k0    <= 16'd0;
           ld_n0    <= 16'd0;
-          ld_m0    <= ld_m0 + rTM;
+          ld_m0    <= ld_m_next[15:0];
           ld_state <= L_WAIT;
          end else begin
           ld_state <= L_IDLE;

@@ -13,6 +13,7 @@
   - `bram_p128_150m` (`32×32×128, P=128, 150 MHz`): `9,635 (5.61%)` LUT、`1,362` LUTMem、`66` BRAM、`258` DSP、`WNS=+0.445 ns`、`1.166 W`；
   - `bram_p128_200m` (`32×32×128, P=128, 200 MHz`): `9,641 (5.61%)` LUT、`1,362` LUTMem、`66` BRAM、`258` DSP、`WNS=+0.151 ns`（`Fmax≈206.2 MHz`, `51.2 GOPS`）、`1.531 W`。
 - 归档报告：`mypaper/PHASE_B2_BRAM_FMAX.md`（并如实记录每 lane 推断 2 个 DSP48E1 的待优化项，留作 B3 合并 `MREG+PREG` 减半）。
+- **PR #7 Review 修复**：将 `gemm_tiled_bram.v` 中 `M`/`K`/`N` 末瓦片判断与推进比较统一扩展为 **17 位无符号相加**（`ld_{k,n,m}_next` / `ld_is_last_{k,n,m}`），防止 `K=65535` 时 `65504+32` 发生 16 位回绕死循环；`tb_gemm_tiled_bram.sv` 将 `mem_a`/`mem_b` 扩至 `65,536` 字节、增加 200,000 周期超时保护并新增 `p64_wrap_1x65535x1` 回归用例。
 
 ---
 

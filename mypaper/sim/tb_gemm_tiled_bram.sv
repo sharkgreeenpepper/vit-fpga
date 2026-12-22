@@ -36,8 +36,8 @@ module tb_gemm_tiled_bram;
   .bytes_read_a(ba2), .bytes_read_b(bb2)
  );
 
- reg [7:0] mem_a [0:197*192-1];
- reg [7:0] mem_b [0:192*197-1];
+ reg [7:0] mem_a [0:65535];
+ reg [7:0] mem_b [0:65535];
  reg [31:0] out_c [0:197*197-1];
 
  function automatic signed [7:0] av(input integer idx);
@@ -99,7 +99,7 @@ module tb_gemm_tiled_bram;
  endtask
 
  task run_p64(input [127:0] tag, input integer m, input integer k, input integer n, input integer tm, input integer tk, input integer tn);
-  integer i;
+  integer i, t;
   begin
    for (i = 0; i < m*k; i = i + 1) mem_a[i] = av(i);
    for (i = 0; i < k*n; i = i + 1) mem_b[i] = bv(i);
@@ -107,7 +107,13 @@ module tb_gemm_tiled_bram;
    cnt1 = 0;
    @(negedge clk); M1 = m; K1 = k; N1 = n; tm1 = tm; tk1 = tk; tn1 = tn; s1 = 1'b1;
    @(negedge clk); s1 = 1'b0;
-   wait(d1); @(posedge clk); #1;
+   t = 0;
+   while (!d1 && t < 200000) begin
+    @(posedge clk);
+    t = t + 1;
+   end
+   if (!d1) $fatal(1, "%0s timeout after %0d cycles (busy=%0d ld_k0=%0d cnt=%0d)", tag, t, b1, dut64.ld_k0, cnt1);
+   #1;
    if (e1) $fatal(1, "%0s error asserted", tag);
    check_golden(tag, m, k, n, cnt1);
    $display("BRAM_GEMM_PASS tag=%0s P=64 M=%0d K=%0d N=%0d T=%0dx%0dx%0d cycles=%0d load=%0d comp=%0d drain=%0d overlap=%0d",
@@ -116,7 +122,7 @@ module tb_gemm_tiled_bram;
  endtask
 
  task run_p128(input [127:0] tag, input integer m, input integer k, input integer n, input integer tm, input integer tk, input integer tn);
-  integer i;
+  integer i, t;
   begin
    for (i = 0; i < m*k; i = i + 1) mem_a[i] = av(i);
    for (i = 0; i < k*n; i = i + 1) mem_b[i] = bv(i);
@@ -124,7 +130,13 @@ module tb_gemm_tiled_bram;
    cnt2 = 0;
    @(negedge clk); M2 = m; K2 = k; N2 = n; tm2 = tm; tk2 = tk; tn2 = tn; s2 = 1'b1;
    @(negedge clk); s2 = 1'b0;
-   wait(d2); @(posedge clk); #1;
+   t = 0;
+   while (!d2 && t < 200000) begin
+    @(posedge clk);
+    t = t + 1;
+   end
+   if (!d2) $fatal(1, "%0s timeout after %0d cycles (busy=%0d ld_k0=%0d cnt=%0d)", tag, t, b2, dut128.ld_k0, cnt2);
+   #1;
    if (e2) $fatal(1, "%0s error asserted", tag);
    check_golden(tag, m, k, n, cnt2);
    $display("BRAM_GEMM_PASS tag=%0s P=128 M=%0d K=%0d N=%0d T=%0dx%0dx%0d cycles=%0d load=%0d comp=%0d drain=%0d overlap=%0d",
@@ -135,6 +147,7 @@ module tb_gemm_tiled_bram;
  initial begin
   repeat(5) @(negedge clk); rstn = 1'b1;
   run_p64("p64_edge_1x1x1",    1,  1,   1, 64, 32, 64);
+  run_p64("p64_wrap_1x65535x1", 1, 65535, 1, 64, 32, 64);
   run_p64("p64_odd_17x33x65", 17, 33,  65, 16, 16, 64);
   run_p64("p64_qk_197x64x197",197, 64, 197, 64, 32, 64);
   run_p128("p128_edge_1x1x1",    1,  1,   1, 32, 32, 128);
