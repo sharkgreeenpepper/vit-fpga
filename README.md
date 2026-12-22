@@ -64,8 +64,8 @@ big/project/
 | **量化参考与 `P=64` SoC（方向 B）** | 12 层 DeiT-Tiny Twin-Uniform PTQ 将 Post-Softmax SQNR 提升至 40.62 dB；Python→`P=64` AXI 38,809 元素 0-LSB 一致；`gemm_soc_p64` 全系统布线收敛（7.14% LUT, 7.44% DSP, WNS=+0.370 ns） | [QUANT_AND_SOC_P64.md](mypaper/QUANT_AND_SOC_P64.md) |
 | **定点 SFU 与真实权重集成** | 完成官方 DeiT-Tiny 真实权重转换（PyTorch↔NumPy 误差 `3.325e-06`）与 ImageNet-1k 评测管线；实现定点 GELU/Softmax/LayerNorm RTL 并通过 22.8 万余元素 XSim 0-LSB 验证；`vit_soc_p64 (GEMM+SFU)` 在 `xc7z035ffg676-2` 100 MHz 收敛（8.63% LUT, 8.22% DSP, WNS=+0.306 ns） | [SFU_AND_VIT_SOC.md](mypaper/SFU_AND_VIT_SOC.md) |
 | **AXI4 突发、`P=128` 评估与 `vit_soc_v2`** | `gemm_axi_burst_wrapper` XSim `deit_b0_qk` 周期降至 `98,167`（**1.77× 加速**，0-LSB 一致）；完成 `64×32×64 (P=64)` 与 `32×32×128 (P=128)` OOC 布线；构建 12 层裸机软件栈；`vit_soc_v2` 100 MHz 收敛（11.89% LUT, 8.22% DSP, WNS=+0.244 ns, 1.908 W）并导出 `.xsa` | [VIT_SOC_V2_OPT.md](mypaper/VIT_SOC_V2_OPT.md) |
-| **全量 ImageNet-1k（50,000 张）评测** | 官方 DeiT-Tiny 权重 6 模式全量实测：`fp32` **`72.14% / 91.13%`**、`uniform_int8_hw_sfu` `71.89% / 90.87%`（`-0.25%`）、**`p2twin_int8_hw_sfu`（真双子矩阵 + 纯移位 + 0-LSB 硬件 SFU）`72.08% / 91.07%`（仅 `-0.06%` Top-1 / `-0.06%` Top-5！）** | [IMAGENET_ACCURACY_EVAL.md](mypaper/IMAGENET_ACCURACY_EVAL.md)、[PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
-| **阶段 B1：双区间机理与质数维度突发消融** | 消除二次量化误差使 MSE 降 **23×–158×**、Top-1 恢复 **`+0.42%`**；质数 $T \in \{197,257,577\}$ 零填充突发较单拍加速 **2.60×–2.79×**；突发感知代价模型 `AR/AW` 误差 **`0.00%`**、周期平均误差 **`0.53%`** | [PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
+| **全量 ImageNet-1k（50,000 / 49,872 张）评测** | 官方 DeiT-Tiny 权重 8 模式实测：`fp32` **`72.14% / 91.13%`**、`uniform_int8_hw_sfu` `71.89% / 90.87%`、`p2twin_int8_hw_sfu`（真双子矩阵 + 纯移位 + 0-LSB 硬件 SFU）**`72.08% / 91.07%`**（严格 49,872 留出 **`72.08% / 91.08%`**，`-0.07% / -0.05%`） | [IMAGENET_ACCURACY_EVAL.md](mypaper/IMAGENET_ACCURACY_EVAL.md)、[PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
+| **阶段 B1：双区间拆解与质数维度突发消融** | 局部 MSE 降 **13.4×–157.8×**；A→B→C→D 严格单调（`B−A=+0.27%`、`C−B=+0.11%`、`D−C=+0.04%`，总计 `+0.42%`）；质数 $T \in \{197,257,577\}$ 零填充突发较单拍加速 **2.60×–2.79×**；代价模型 `AR/AW` 误差 **`0.00%`**、周期误差 **`0.53%`** | [PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
 
 ---
 

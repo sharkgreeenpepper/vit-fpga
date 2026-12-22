@@ -263,10 +263,18 @@ def _gemm_twin_gelu_static_w(ghw: torch.Tensor, key: str, pw: PreparedWeights) -
 @torch.no_grad()
 def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mode: str = "fp32",
                                 p2_shifts: Optional[List[int]] = None) -> torch.Tensor:
-    assert mode in ("fp32", "uniform_int8", "uniform_int8_hw_sfu", "twin_int8", "twin_int8_hw_sfu", "p2twin_int8_hw_sfu")
+    assert mode in (
+        "fp32",
+        "uniform_int8",
+        "uniform_int8_hw_sfu",
+        "twin_int8",
+        "twin_int8_hw_sfu",
+        "b1_attn_only_hw_sfu",
+        "p2twin_int8_hw_sfu",
+    )
     if mode == "p2twin_int8_hw_sfu":
         assert p2_shifts is not None and len(p2_shifts) == 12, "p2twin_int8_hw_sfu requires 12 per-block shifts"
-    use_hw_sfu = mode in ("uniform_int8_hw_sfu", "twin_int8_hw_sfu", "p2twin_int8_hw_sfu")
+    use_hw_sfu = mode in ("uniform_int8_hw_sfu", "twin_int8_hw_sfu", "b1_attn_only_hw_sfu", "p2twin_int8_hw_sfu")
     w = pw.w
     luts = pw.luts
     B = img_nchw.shape[0]
@@ -315,6 +323,12 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
                 phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
                 phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
                 probs = _quant_twin_softmax_dequant_batched(phw, shift_k=3)
+            elif mode == "b1_attn_only_hw_sfu":
+                # Group B: TRUE dual-range A@V with fixed k=3, naive double-quantized GELU->FC2
+                phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
+                phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
+                heads.append(_gemm_twin_softmax_dynamic_b(phw, vh, shift_k=3))
+                continue
             else:  # p2twin_int8_hw_sfu: TRUE dual-range power-of-2 shift split + 0-LSB HW SFU
                 phw_q = sfu_softmax_q78_to_uq015_torch(float_to_q78_i64(scores), luts)
                 phw = phw_q.to(torch.float32) / np.float32(SOFTMAX_SCALE)
@@ -343,7 +357,8 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
         elif mode == "twin_int8":
             g1 = _quant_twin_gelu_dequant_batched(F.gelu(h1))
             x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
-        elif mode == "twin_int8_hw_sfu":
+        elif mode in ("twin_int8_hw_sfu", "b1_attn_only_hw_sfu"):
+            # Group A & Group B keep naive double-quantized GELU->FC2 path for isolated A@V ablation
             ghw = sfu_gelu_q78_f32_torch(h1, luts)
             g1 = _quant_twin_gelu_dequant_batched(ghw)
             x = x + _gemm_static_w(g1, p + "fc2_w", pw, mode) + w[p + "fc2_b"]
@@ -526,7 +541,17 @@ def evaluate_dataset(args) -> None:
         raise ValueError("p2twin_int8_hw_sfu requires --p2-shifts or --calib-p2-samples")
 
     total_available = len(ds)
-    if args.max_samples and args.max_samples < len(ds):
+    calib_manifest_paths = None
+    if args.eval_calib_subset > 0:
+        stride = max(1, len(ds) // args.eval_calib_subset)
+        calib_idx = list(range(0, len(ds), stride))[:args.eval_calib_subset]
+        if hasattr(ds, "samples"):
+            calib_manifest_paths = [
+                {"index": int(i), "relpath": os.path.relpath(ds.samples[i][0], args.data_dir).replace("\\", "/"), "label": int(ds.samples[i][1])}
+                for i in calib_idx
+            ]
+        ds = torch.utils.data.Subset(ds, calib_idx)
+    elif args.max_samples and args.max_samples < len(ds):
         indices = list(range(args.calib_samples, min(len(ds), args.calib_samples + args.max_samples)))
         ds = torch.utils.data.Subset(ds, indices)
     if args.num_shards > 1:
@@ -591,6 +616,8 @@ def evaluate_dataset(args) -> None:
         "wall_seconds": round(wall_s, 2),
         "modes": {},
     }
+    if calib_manifest_paths is not None:
+        summary["calib_subset_entries"] = calib_manifest_paths
     fp32_t1 = 100.0 * top1["fp32"] / tot if "fp32" in top1 else None
     fp32_t5 = 100.0 * top5["fp32"] / tot if "fp32" in top5 else None
     for m in modes:
@@ -637,6 +664,7 @@ def main():
     ap.add_argument("--cpu", action="store_true")
     ap.add_argument("--modes", nargs="+", default=["fp32", "uniform_int8", "twin_int8", "twin_int8_hw_sfu"])
     ap.add_argument("--calib-p2-samples", type=int, default=0, help="Unlabeled calibration images for p2twin shifts")
+    ap.add_argument("--eval-calib-subset", type=int, default=0, help="Evaluate only the exact strided N calibration subset")
     ap.add_argument("--calib-only", action="store_true", help="Exit after printing calibrated --p2-shifts")
     ap.add_argument("--p2-shifts", type=str, default=None, help="Comma-separated 12 power-of-2 Softmax shift integers")
     ap.add_argument("--self-test", action="store_true")
