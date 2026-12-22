@@ -4,6 +4,23 @@
 
 ---
 
+## [2026-12-22] 阶段 B1：消除二次量化真双区间纯移位 PTQ（50k Top-1 仅 -0.06%）与质数维度零填充突发消融（分支 `feat/b1-quant-and-prime-burst`）
+- **Track B1-A（算法—硬件协同与 PR #6 Review 补实验）**：
+  - 局部 MSE 实验提示二次量化是朴素 `twin_int8` 退化的可能原因（`k=1` 处 `A@V` MSE 放大 **3.1×**）。
+  - 在 `vit_z7035/eval_imagenet.py` 实现真双子矩阵纯移位模式 `p2twin_int8_hw_sfu`、对称 `uniform_int8_hw_sfu` 及隔离对照组 `b1_attn_only_hw_sfu`（B 组）；128 张无标签图片（清单 `vit_z7035/p2_calib_128_manifest.json`）校准得 **`4,4,3,3,3,4,4,4,4,4,4,4`**，12 层 Attention MSE 较 `k=0` 降低 **13.4×–157.8×**。
+  - **PR #6 A→B→C→D 控制变量补实验**（全量 50,000 与严格排除 128 张校准图后的 **49,872** 张结果统一存档 `vit_z7035/imagenet_eval_50k.json`）：
+    - A 组 `twin_int8_hw_sfu`: `71.66%` (`35,829`) / `90.87%`（49,872: `71.66% / 90.87%`）；
+    - B 组 `b1_attn_only_hw_sfu`（仅切真 `A@V` k=3）: `71.93%` (`35,963`) / `90.98%`（**`B−A = +0.268%` / `+134` 张**；49,872: **`+0.271%`**）；
+    - C 组 `p2twin_k3_hw_sfu`（再切真 `GELU→FC2`）: `72.04%` (`36,018`) / `91.08%`（**`C−B = +0.110%` / `+55` 张**；49,872: **`+0.116%`**）；
+    - D 组 `p2twin_int8_hw_sfu`（再加逐层校准 `k`）: **`72.08%` (`36,038`) / `91.07%`**（**`D−C = +0.040%` / `+20` 张**，相对 FP32 Top-1 正确总数净少 31 张 `-0.06%`；49,872: **`72.08% / 91.08%`**, `-0.07% / -0.05%`）。
+  - `uniform_int8_hw_sfu`：**`71.89% / 90.87%`**（49,872: `71.90% / 90.87%`）。
+- **Track B1-B（质数维度突发消融与精确代价建模）**：
+  - 新增 `mypaper/sim/tb_prime_burst_ablation.sv` 与 `mypaper/test_prime_burst_ablation.tcl`（`RD_LAT=4, WR_LAT=2, P=64`），输出 `PRIME_ABL_ALL_PASS`（全有效元素 0-LSB 一致）：`zero_pad_burst` 较 `no_pad_single` 加速 **`2.60×` (`T=197`) / `2.66×` (`T=257`) / `2.79×` (`T=577`)**，较 `pad64_burst` 加速 **`1.33× / 1.25× / 1.11×`**，且 `T=257` 取得 4 方案最低总 DDR 流量（`763,272 B`）。
+  - 扩展 `vit_z7035/cost_model.py` 新增 `predict_axi_burst_metrics` 与 `validate_against_prime_burst_xsim`：9 组突发用例 **`AR_tx` 误差 `0.00%`**、**`AW_tx` 误差 `0.00%`**、**周期平均误差 `0.53%`**（最大 `1.37%`）；`unittest` **11/11 通过**（`7.801 s`）。
+  - 归档中文报告：`mypaper/PHASE_B1_ABLATION.md`。
+
+---
+
 ## [2026-12-22] 全量 ImageNet-1k（50,000 张）4 模式 Top-1/Top-5 实测完成（分支 `feat/imagenet-1k-eval`）
 - **评测管线向量化与 0-LSB 校验（`vit_z7035/eval_imagenet.py`）**：
   - 实现纯 PyTorch 向量化定点 SFU（65,536 项预计算 0-LSB `GELU` 查表 + `int64` 精确 `Softmax`/`LayerNorm`），与 `sfu_fixed.py` 逐位对比 **0-LSB 完全一致**；实现逐样本动态量化与交错多进程分片（`--num-shards` / `--shard-idx`），单次 JPEG 解码同步跑完 4 模式，自检通过（`FP32` `B1Err=3.161e-06`、`B2Err=3.039e-06`、INT8 `B1vsB2=0.0e+00`）。

@@ -281,9 +281,161 @@ def optimize_under_sram_budget(sram_budget_bytes: int = 32768, bw_bytes_per_clk:
           f"Bus={opt_bus/1e6:.2f} MB ({best_fixed_bus/opt_bus:.2f}x traffic reduction)\n")
 
 
+@dataclass
+class AxiBurstMetrics:
+    total_cycles: int
+    load_cycles: int
+    compute_cycles: int
+    ar_tx: int
+    ar_beats: int
+    aw_tx: int
+    rd_bus_bytes: int
+    wr_bus_bytes: int
+    total_bus_bytes: int
+
+
+def _line_cache_refills(addr_ranges: List[Tuple[int, int]], line_bytes: int = 64) -> int:
+    """Exact single-line 64B cache refill count (matches gemm_axi_burst_wrapper)."""
+    cached_line = None
+    refills = 0
+    for start, length in addr_ranges:
+        end = start + length - 1
+        first_line = start // line_bytes
+        last_line = end // line_bytes
+        for ln in range(first_line, last_line + 1):
+            if ln != cached_line:
+                refills += 1
+                cached_line = ln
+    return refills
+
+
+def predict_axi_burst_metrics(M: int, K: int, N: int, tm: int = 32, tk: int = 32, tn: int = 64,
+                              p: int = 64, beat_bytes: int = 8, line_bytes: int = 64,
+                              rd_lat: int = 4, wr_lat: int = 2,
+                              a_base: int = 0x10000, b_base: int = 0x40000,
+                              c_base: int = 0x100000) -> AxiBurstMetrics:
+    """Burst-aware analytical model for gemm_axi_burst_wrapper (64B ARLEN=7 line cache
+    + dual-INT32 64-bit write coalescing + 16 inflight BRESPs).
+    """
+    beats_per_line = line_bytes // beat_bytes
+    ar_tx = 0
+    aw_tx = 0
+    tot_load = 0
+    tot_comp = 0
+    cached_line = None
+    tiles = []
+
+    for m0 in range(0, M, tm):
+        m_eff = min(tm, M - m0)
+        for n0 in range(0, N, tn):
+            n_eff = min(tn, N - n0)
+            ng_eff = math.ceil(n_eff / p)
+            k_list = list(range(0, K, tk))
+            for idx_k, k0 in enumerate(k_list):
+                k_eff = min(tk, K - k0)
+                t_refills = 0
+                a_beats = m_eff * math.ceil(k_eff / beat_bytes)
+                b_beats = k_eff * math.ceil(n_eff / beat_bytes)
+                # Load A rows in tile
+                for mi in range(m_eff):
+                    r_addr = a_base + (m0 + mi) * K + k0
+                    for bk in range(0, k_eff, beat_bytes):
+                        blen = min(beat_bytes, k_eff - bk)
+                        s = r_addr + bk
+                        e = s + blen - 1
+                        for ln in range(s // line_bytes, e // line_bytes + 1):
+                            if ln != cached_line:
+                                t_refills += 1
+                                cached_line = ln
+                # Load B rows in tile
+                for ki in range(k_eff):
+                    r_addr = b_base + (k0 + ki) * N + n0
+                    for bn in range(0, n_eff, beat_bytes):
+                        blen = min(beat_bytes, n_eff - bn)
+                        s = r_addr + bn
+                        e = s + blen - 1
+                        for ln in range(s // line_bytes, e // line_bytes + 1):
+                            if ln != cached_line:
+                                t_refills += 1
+                                cached_line = ln
+
+                ar_tx += t_refills
+                # Per-refill overhead (rd_lat + burst beats + FSM turn) + hit beat cycles
+                ld_t = t_refills * (rd_lat + beats_per_line + 1) + (a_beats + b_beats)
+                cp_t = m_eff * ng_eff * (k_eff + 2)
+                dr_t = 0
+                if idx_k == len(k_list) - 1:
+                    t_aw = 0
+                    for mi in range(m_eff):
+                        row_base = c_base + (m0 + mi) * N * 4 + n0 * 4
+                        prev_word = None
+                        for ni in range(n_eff):
+                            w_addr = (row_base + ni * 4) // beat_bytes
+                            if w_addr != prev_word:
+                                t_aw += 1
+                                prev_word = w_addr
+                    aw_tx += t_aw
+                    # Dual-INT32 drain overlaps with AXI AW/W pipeline
+                    dr_t = m_eff * n_eff + max(0, t_aw - m_eff * n_eff) + wr_lat
+                tot_load += ld_t
+                tot_comp += cp_t
+                tiles.append((ld_t, cp_t, dr_t))
+
+    load_end = 0
+    comp_end = 0
+    bank_free = [0, 0]
+    for i, (ld, cp, dr) in enumerate(tiles):
+        b = i % 2
+        ld_start = max(load_end, bank_free[b])
+        load_end = ld_start + ld
+        cp_start = max(comp_end, load_end) + 1
+        cp_finish = cp_start + cp
+        bank_free[b] = cp_finish
+        comp_end = cp_finish + dr
+
+    ar_beats = ar_tx * beats_per_line
+    rd_bus = ar_beats * beat_bytes
+    wr_bus = aw_tx * beat_bytes
+    return AxiBurstMetrics(comp_end, tot_load, tot_comp, ar_tx, ar_beats, aw_tx,
+                           rd_bus, wr_bus, rd_bus + wr_bus)
+
+
+def validate_against_prime_burst_xsim():
+    """Validate burst-aware model against Phase B1-B XSim ablation (tb_prime_burst_ablation.sv)."""
+    # (tag, T_pad, meas_cycles, meas_ar_tx, meas_aw_tx)
+    measured = [
+        ("T197_pad16",    208, 103481,  4464,  21632),
+        ("T197_pad64",    256, 136549,  4096,  32768),
+        ("T197_zero_pad", 197, 102928,  4719,  19797),
+        ("T257_pad16",    272, 170833,  7328,  36992),
+        ("T257_pad64",    320, 212671,  6400,  51200),
+        ("T257_zero_pad", 257, 170109,  7718,  33665),
+        ("T577_pad16",    592, 761333, 32208, 175232),
+        ("T577_pad64",    640, 847021, 25600, 204800),
+        ("T577_zero_pad", 577, 764939, 34473, 169345),
+    ]
+    print("=== Burst-Aware AXI4 Model vs Prime-T XSim Measured Validation ===")
+    ar_errs, aw_errs, cyc_errs = [], [], []
+    for tag, tp, m_cyc, m_ar, m_aw in measured:
+        pr = predict_axi_burst_metrics(tp, 64, tp, tm=32, tk=32, tn=64, p=64)
+        e_ar = abs(pr.ar_tx - m_ar) / m_ar * 100.0
+        e_aw = abs(pr.aw_tx - m_aw) / m_aw * 100.0
+        e_cyc = abs(pr.total_cycles - m_cyc) / m_cyc * 100.0
+        ar_errs.append(e_ar)
+        aw_errs.append(e_aw)
+        cyc_errs.append(e_cyc)
+        print(f"  {tag:<14} AR: {pr.ar_tx:>5}/{m_ar:>5} ({e_ar:.2f}%) | "
+              f"AW: {pr.aw_tx:>6}/{m_aw:>6} ({e_aw:.2f}%) | "
+              f"cyc: {pr.total_cycles:>7}/{m_cyc:>7} ({e_cyc:.2f}%)")
+    print(f"  Mean Err -> AR={sum(ar_errs)/len(ar_errs):.2f}%, "
+          f"AW={sum(aw_errs)/len(aw_errs):.2f}%, Cycles={sum(cyc_errs)/len(cyc_errs):.2f}%\n")
+    return max(ar_errs), max(aw_errs), max(cyc_errs)
+
+
 if __name__ == "__main__":
     validate_against_m2_xsim()
     validate_against_m3_xsim()
+    validate_against_prime_burst_xsim()
     for bw, lat in [(2.0, 4), (4.0, 4), (8.0, 1)]:
         optimize_deit_tiny_schedule(bw_bytes_per_clk=bw, burst_lat=lat)
         print()
