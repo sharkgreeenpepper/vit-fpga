@@ -64,6 +64,7 @@ big/project/
 | **量化参考与 `P=64` SoC（方向 B）** | 12 层 DeiT-Tiny Twin-Uniform PTQ 将 Post-Softmax SQNR 提升至 40.62 dB；Python→`P=64` AXI 38,809 元素 0-LSB 一致；`gemm_soc_p64` 全系统布线收敛（7.14% LUT, 7.44% DSP, WNS=+0.370 ns） | [QUANT_AND_SOC_P64.md](mypaper/QUANT_AND_SOC_P64.md) |
 | **定点 SFU 与真实权重集成** | 完成官方 DeiT-Tiny 真实权重转换（PyTorch↔NumPy 误差 `3.325e-06`）与 ImageNet-1k 评测管线；实现定点 GELU/Softmax/LayerNorm RTL 并通过 22.8 万余元素 XSim 0-LSB 验证；`vit_soc_p64 (GEMM+SFU)` 在 `xc7z035ffg676-2` 100 MHz 收敛（8.63% LUT, 8.22% DSP, WNS=+0.306 ns） | [SFU_AND_VIT_SOC.md](mypaper/SFU_AND_VIT_SOC.md) |
 | **AXI4 突发、`P=128` 评估与 `vit_soc_v2`** | `gemm_axi_burst_wrapper` XSim `deit_b0_qk` 周期降至 `98,167`（**1.77× 加速**，0-LSB 一致）；完成 `64×32×64 (P=64)` 与 `32×32×128 (P=128)` OOC 布线；构建 12 层裸机软件栈；`vit_soc_v2` 100 MHz 收敛（11.89% LUT, 8.22% DSP, WNS=+0.244 ns, 1.908 W）并导出 `.xsa` | [VIT_SOC_V2_OPT.md](mypaper/VIT_SOC_V2_OPT.md) |
+| **全量 ImageNet-1k（50,000 张）评测** | 官方 DeiT-Tiny 权重 4 模式全量实测：`fp32` **`72.14% / 91.13%`**、`uniform_int8` `71.84% / 90.88%`（`-0.30%`）、`twin_int8` `71.71% / 90.85%`（`-0.43%`）、**`twin_int8_hw_sfu` `71.66% / 90.87%`（`-0.48%` Top-1 / `-0.26%` Top-5，0-LSB 硬件 SFU 几乎无损）** | [IMAGENET_ACCURACY_EVAL.md](mypaper/IMAGENET_ACCURACY_EVAL.md) |
 
 ---
 
@@ -93,4 +94,4 @@ big/project/
 ## 五、证据边界声明
 
 - 当前所有硬件指标均来自 **Vivado/XSim 2025.2 行为仿真、Vivado OOC/全系统布局布线时序与无向量功耗估算**：目标板卡封装已依据 ALINX AX7Z035B 官方手册第 6 页确认为 **`xc7z035ffg676-2`**（保留原装散热风扇未拆），全部活跃构建/仿真脚本及主力 `gemm_soc_p64` / `vit_soc_p64` / `vit_soc_v2` 全系统布局布线均已在 `xc7z035ffg676-2` 下统一并验证通过；早期 M1–M4 与方向 A 历史阶段报告保留为 `xc7z035fbg676-2` 归档数据（两者同芯片内核资源与 `-2` 速度等级），最终上板 `.bit` 与 AX7Z035B 实板延迟/功耗实测仍待完成。
-- 软件部分已完成官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换、PyTorch↔NumPy FP32 等价校验、样本输入 PTQ/HW-SFU SQNR 对比、12 层裸机 C 运行时 `-fsyntax-only` 静态检查与软硬件 0-LSB 一致性，并已搭建完整 ImageNet-1k 评测脚本 `eval_imagenet.py`；因本地暂缺 ImageNet-1k 50,000 张验证集图片与 Vitis ARM Cortex-A9 BSP 工程，尚未实测真实 Top-1/Top-5 准确率与实板 `.elf`。
+- 软件部分已完成官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换、PyTorch↔NumPy FP32 等价校验、**完整 ImageNet-1k 50,000 张验证集 4 模式 Top-1/Top-5 实测**（结果存档于 `vit_z7035/imagenet_eval_50k.json`，0-LSB 硬件 SFU 相对 FP32 仅下降 `0.48%` Top-1 / `0.26%` Top-5）、12 层裸机 C 运行时静态检查与软硬件 0-LSB 一致性校验；当前仅缺 Vitis ARM Cortex-A9 BSP 工程与 AX7Z035B 实板 `.elf` 运行实测。

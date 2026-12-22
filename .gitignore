@@ -37,7 +37,10 @@ Thumbs.db
 # Model weights & external datasets
 /vit_z7035/weights/
 /vit_z7035/data/
+/vit_z7035/datasets/
 *.npz
 *.pth
 *.bin
 *.safetensors
+*.tar
+*.parquet
