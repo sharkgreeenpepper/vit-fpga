@@ -66,6 +66,7 @@ big/project/
 | **AXI4 突发、`P=128` 评估与 `vit_soc_v2`** | `gemm_axi_burst_wrapper` XSim `deit_b0_qk` 周期降至 `98,167`（**1.77× 加速**，0-LSB 一致）；完成 `64×32×64 (P=64)` 与 `32×32×128 (P=128)` OOC 布线；构建 12 层裸机软件栈；`vit_soc_v2` 100 MHz 收敛（11.89% LUT, 8.22% DSP, WNS=+0.244 ns, 1.908 W）并导出 `.xsa` | [VIT_SOC_V2_OPT.md](mypaper/VIT_SOC_V2_OPT.md) |
 | **全量 ImageNet-1k（50,000 / 49,872 张）评测** | 官方 DeiT-Tiny 权重 8 模式实测：`fp32` **`72.14% / 91.13%`**、`uniform_int8_hw_sfu` `71.89% / 90.87%`、`p2twin_int8_hw_sfu`（真双子矩阵 + 纯移位 + 0-LSB 硬件 SFU）**`72.08% / 91.07%`**（严格 49,872 留出 **`72.08% / 91.08%`**，`-0.07% / -0.05%`） | [IMAGENET_ACCURACY_EVAL.md](mypaper/IMAGENET_ACCURACY_EVAL.md)、[PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
 | **阶段 B1：双区间拆解与质数维度突发消融** | 局部 MSE 降 **13.4×–157.8×**；A→B→C→D 严格单调（`B−A=+0.27%`、`C−B=+0.11%`、`D−C=+0.04%`，总计 `+0.42%`）；质数 $T \in \{197,257,577\}$ 零填充突发较单拍加速 **2.60×–2.79×**；代价模型 `AR/AW` 误差 **`0.00%`**、周期误差 **`0.53%`** | [PHASE_B1_ABLATION.md](mypaper/PHASE_B1_ABLATION.md) |
+| **阶段 B2：BRAM36 流水线重构与 `200 MHz` 扫频** | `gemm_tiled_bram` 通过 7 组 XSim 0-LSB 验证；LUTRAM 暴降 **87.2%–93.2%**（LUT 降 **2.3×–3.0×**）；`P=64`（`5,284` LUT, `34` BRAM）与 `P=128`（`9,641` LUT, `66` BRAM）均零违例收敛于 **`200 MHz`**（`Fmax=210.2 / 206.2 MHz`，理论峰值 **`51.2 GOPS`**） | [PHASE_B2_BRAM_FMAX.md](mypaper/PHASE_B2_BRAM_FMAX.md) |
 
 ---
 

@@ -21,10 +21,10 @@
   - 已实现 `gemm_axi_burst_wrapper.v`（64B `ARLEN=7` 读缓存 + 双 INT32 写合并 + 16 在途 `BRESP`），XSim `deit_b0_qk` 单算子获得 **1.77× 加速**（`174,236 -> 98,167` 周期），`vit_soc_v2` 全系统 100 MHz 收敛并导出 `vit_soc_v2.xsa`。（可选后续：若实板需要更高理论带宽，可进一步将 `gemm_0` 的 A/B 读拆分为双 HP 口或接入 `P=128`。）
 - [x] **阶段 B1（方案 B 冲击高水平论文）**：
   - 已完成消除二次量化误差的真双子矩阵纯移位 PTQ（`p2twin_int8_hw_sfu`：`72.08% / 91.07%`，全量 50k 仅 `-0.06%` Top-1 / `-0.06%` Top-5！）、`uniform_int8_hw_sfu`（`71.89% / 90.87%`）、质数维度 `T={197,257,577}` 4 路突发消融（`PRIME_ABL_ALL_PASS`）与精确突发代价模型（`AR/AW` 误差 `0.00%`，周期误差 `0.53%`），报告见 `mypaper/PHASE_B1_ABLATION.md`。
-- [ ] **阶段 B2（BRAM36 同步读 + DSP48E1 流水线重构，目标 `150–200 MHz`）**：
-  - 新增 `gemm_tiled_bram.v` 释放 `10,502` LUTRAM 至 BRAM36，打通 `BRAM -> MREG -> PREG` 流水线，完成 `P=64/128` @ `150/175/200 MHz` OOC 收敛与 XSim 0-LSB 验证。
-- [ ] **阶段 B3（资源共享统一 0-LSB SFU + `GEMM→SFU` 片上直连流式融合 `vit_soc_v3`）**：
-  - 重构 `sfu_unified.v` 压缩面积 30%–45% 且保持 0-LSB；打通 `Q@K^T → Softmax` 与 `FC1 → GELU` 片上旁路减少 DDR 往返。
+- [x] **阶段 B2（BRAM36 同步读 + DSP48E1 流水线重构，目标 `150–200 MHz`）**：
+  - 已完成 `gemm_tiled_bram.v`（7 组 XSim 0-LSB 通过），`P=64`（`5,284` LUT, `674` LUTMem, `WNS=+0.243 ns`, `Fmax≈210.2 MHz`）与 `P=128`（`9,641` LUT, `1,362` LUTMem, `WNS=+0.151 ns`, `Fmax≈206.2 MHz`, `51.2 GOPS`）均零违例收敛于 **`200 MHz`**，报告见 `mypaper/PHASE_B2_BRAM_FMAX.md`。
+- [ ] **阶段 B3（`MREG+PREG` 单 DSP 打包 + 资源共享统一 0-LSB SFU + `GEMM→SFU` 片上直连融合 `vit_soc_v3`）**：
+  - 合并 `prod_s3`/`acc_vec` 减半 DSP 占用（`130->66` / `258->130`）；重构 `sfu_unified.v` 压缩面积 30%–45% 且保持 0-LSB；打通 `Q@K^T → Softmax` 与 `FC1 → GELU` 片上旁路，构建 `150–200 MHz` 全系统 `vit_soc_v3`。
 - [ ] **实物上板闭环验证（阶段 B4 / 方向 C，需硬件就绪后执行）**：
   - 结合 AX7Z035B V2.0 引脚/DDR3 预设约束为 `vit_soc_v2` 生成 `.bit`，在 Vitis 导入 `build/vit_soc_v2/vit_soc_v2.xsa` 并编译链接 `sw/vit_deit_runtime.c`（加载 `deit_tiny_weights.bin` 至 DDR），采集 12 层 DeiT-Tiny 真实板上延迟（FPS）、HP 口实测带宽与整板实测功耗（GOPS/W），并加入 CPU/GPU 基线横向对比。
 
