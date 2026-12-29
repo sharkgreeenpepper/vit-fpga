@@ -160,5 +160,9 @@ report_power -file [file join $proj_dir vit_soc_v3_routed_power.rpt]
 write_bitstream -force [file join $proj_dir vit_soc_v3.bit]
 write_hw_platform -fixed -include_bit -force -file [file join $proj_dir vit_soc_v3.xsa]
 
+set ps7_init_src [file join $proj_dir vit_soc_v3.gen sources_1 bd vit_soc_v3 ip vit_soc_v3_ps7_0 ps7_init.tcl]
+if {![file exists $ps7_init_src]} { error "Missing generated ps7_init.tcl at $ps7_init_src" }
+file copy -force $ps7_init_src [file join $proj_dir ps7_init.tcl]
+
 puts "VIT_SOC_V3_IMPL_DONE tm=$max_tm tk=$max_tk tn=$max_tn p=$p_par freq=$freq_mhz act_fclk0=$act_fclk0"
 close_project

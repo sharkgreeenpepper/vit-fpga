@@ -14,6 +14,7 @@
   - 代价模型实板校核：读通道标定 `rd_lat = 26` cycles 后跨 8 类算子 `load_cycles` 平均误差 **`1.06%`**（最大 `4.05%`）；
   - PS-XADC 实测：`TEMP=32.48 °C`, `VCCINT=0.9990 V`, `VCCAUX=1.7966 V`, `VCCBRAM=0.9990 V`, `VCCPINT=0.9961 V`, `VCCPAUX=1.7966 V`, `VCCDDR=1.4890 V`。
 - 归档中文报告：`mypaper/PHASE_B4_BOARD_MEASUREMENT.md`。
+- **PR #9 Review 修复（纯离线加固，未重新烧录或上板）**：① `board_bench_vit_soc_v3.py` 的 Tcl `run_gemm`/`run_sfu` 与 Python 校验函数新增逐次 `rep` 状态 `(st & 0x7)==0x2`、超时 `polls < 20000`、`rep` 完整无重复及元素计数（`els == num_rows×vec_len`、`fe == M×N`）强校验，JSON 保留 `raw_res_rows` 并新增 `--replay-log` 离线审计；② `build_vit_soc_v3.tcl` 显式导出 `ps7_init.tcl` 至 `build/vit_soc_v3/`，`board_bench_vit_soc_v3.py` 在烧录前自动校验 `.bit`、从 `.xsa`/`.gen` 提取或解析 `ps7_init.tcl` 并预检 `--all` 所需的 8 个 SFU `.hex`；③ `PHASE_B4_BOARD_MEASUREMENT.md` §4.2 与 `README.md` 明确 `QK^T→Softmax` `2.05×` 为 `0x24` 核心周期寄存器读数并列示尾部估算 `483,905` cyc / `2.01×`，§2 说明输出缓冲于 `repeats` 结束后统一回读校验 0-LSB；④ 新增离线故障注入回归单测 `vit_z7035/tests/test_board_bench_validation.py`（全套 `unittest` 20/20 通过）。
 
 ---
 

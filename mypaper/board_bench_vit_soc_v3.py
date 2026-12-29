@@ -16,9 +16,11 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import time
+import zipfile
 from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 
@@ -36,6 +38,20 @@ BUILD_DIR = os.path.join(ROOT, "build", "vit_soc_v3")
 BIT_PATH = os.path.join(BUILD_DIR, "vit_soc_v3.bit")
 PS7_INIT_TCL = os.path.join(BUILD_DIR, "ps7_init.tcl")
 SIM_DIR = os.path.join(ROOT, "sim")
+POLL_LIMIT = 20000
+PS7_GEN_REL = os.path.join(
+    "vit_soc_v3.gen", "sources_1", "bd", "vit_soc_v3", "ip", "vit_soc_v3_ps7_0", "ps7_init.tcl"
+)
+REQUIRED_SFU_HEX_FILES = (
+    "sfu_ln_in.hex",
+    "sfu_ln_gamma.hex",
+    "sfu_ln_beta.hex",
+    "sfu_ln_gold.hex",
+    "sfu_sm_in.hex",
+    "sfu_sm_gold.hex",
+    "sfu_ge_in.hex",
+    "sfu_ge_gold.hex",
+)
 
 # AXI4-Lite bases
 GEMM_BASE = 0x43C00000
@@ -92,14 +108,85 @@ def tcl_path(p: str) -> str:
     return p.replace("\\", "/")
 
 
-def program_bit_via_vivado() -> None:
+def resolve_ps7_init_tcl(build_dir: str = BUILD_DIR) -> str:
+    """Resolve ps7_init.tcl from XSA, Vivado generated BD IP dir, or build_dir."""
+    xsa_path = os.path.join(build_dir, "vit_soc_v3.xsa")
+    gen_path = os.path.join(build_dir, PS7_GEN_REL)
+    dst_path = os.path.join(build_dir, "ps7_init.tcl")
+
+    if os.path.isfile(xsa_path):
+        try:
+            with zipfile.ZipFile(xsa_path, "r") as zf:
+                match = None
+                for name in zf.namelist():
+                    if name == "ps7_init.tcl" or name.endswith("/ps7_init.tcl"):
+                        match = name
+                        break
+                if match is not None:
+                    xsa_mtime = os.path.getmtime(xsa_path)
+                    gen_newer = os.path.isfile(gen_path) and os.path.getmtime(gen_path) > xsa_mtime
+                    if not gen_newer:
+                        if not os.path.isfile(dst_path) or xsa_mtime >= os.path.getmtime(dst_path):
+                            os.makedirs(build_dir, exist_ok=True)
+                            with open(dst_path, "wb") as f:
+                                f.write(zf.read(match))
+                        return dst_path
+        except zipfile.BadZipFile:
+            pass
+
+    if os.path.isfile(gen_path):
+        if not os.path.isfile(dst_path) or os.path.getmtime(gen_path) >= os.path.getmtime(dst_path):
+            os.makedirs(build_dir, exist_ok=True)
+            shutil.copy2(gen_path, dst_path)
+        return dst_path
+
+    if os.path.isfile(dst_path):
+        return dst_path
+
+    raise FileNotFoundError(
+        f"Missing ps7_init.tcl in {build_dir} (checked vit_soc_v3.xsa, {PS7_GEN_REL}, and ps7_init.tcl). "
+        "Please rebuild with: vivado -mode batch -source build_vit_soc_v3.tcl"
+    )
+
+
+def check_prerequisites(
+    mode_all: bool,
+    skip_program: bool,
+    build_dir: str = BUILD_DIR,
+    sim_dir: str = SIM_DIR,
+) -> Tuple[str, str]:
+    """Validate bitstream, ps7_init.tcl, and required hex files before programming."""
+    bit_path = os.path.join(build_dir, "vit_soc_v3.bit")
+    if not skip_program and not os.path.isfile(bit_path):
+        raise FileNotFoundError(
+            f"Missing bitstream {bit_path}. "
+            "Please rebuild with: vivado -mode batch -source build_vit_soc_v3.tcl"
+        )
+
+    ps7_init_path = resolve_ps7_init_tcl(build_dir)
+
+    if mode_all:
+        missing_hex = [
+            name for name in REQUIRED_SFU_HEX_FILES if not os.path.isfile(os.path.join(sim_dir, name))
+        ]
+        if missing_hex:
+            raise FileNotFoundError(
+                f"Missing required SFU hex file(s) in {sim_dir}: {', '.join(missing_hex)}. "
+                r"Regenerate with: python ..\vit_z7035\sfu_fixed.py --export-sfu-hex sim "
+                r"(optional QK real vector: python ..\vit_z7035\deit_tiny_quant.py --export-hex sim)"
+            )
+
+    return bit_path, ps7_init_path
+
+
+def program_bit_via_vivado(bit_path: str = BIT_PATH) -> None:
     tcl = "\n".join([
         "open_hw_manager",
         "connect_hw_server -allow_non_jtag",
         "open_hw_target",
         "current_hw_device [get_hw_devices xc7z035_1]",
         "set dev [current_hw_device]",
-        f'set_property PROGRAM.FILE {{{tcl_path(BIT_PATH)}}} $dev',
+        f'set_property PROGRAM.FILE {{{tcl_path(bit_path)}}} $dev',
         "program_hw_devices $dev",
         "refresh_hw_device -update_hw_probes false $dev",
         "close_hw_target",
@@ -139,13 +226,13 @@ def parse_kv_lines(out: str, prefix: str = "RES ") -> List[Dict[str, str]]:
     return rows
 
 
-def tcl_boot_header() -> str:
+def tcl_boot_header(ps7_init_tcl: str = PS7_INIT_TCL, poll_limit: int = POLL_LIMIT) -> str:
     lines = [
         "connect",
         "configparams force-mem-access 1",
         "after 500",
         'targets -set -nocase -filter {name =~ "APU*"}',
-        f'source "{tcl_path(PS7_INIT_TCL)}"',
+        f'source "{tcl_path(ps7_init_tcl)}"',
         "ps7_init",
         "ps7_post_config",
         "after 200",
@@ -201,7 +288,7 @@ def tcl_boot_header() -> str:
         f"    mwr {GEMM_BASE + 0x00} 1",
         "    set st 0",
         "    set poll 0",
-        "    while {(($st & 0x2) == 0) && ($poll < 20000)} {",
+        f"    while {{(($st & 0x2) == 0) && ($poll < {poll_limit})}} {{",
         f"      set st [mrd_u32 {GEMM_BASE + 0x04}]",
         "      incr poll",
         "    }",
@@ -214,6 +301,12 @@ def tcl_boot_header() -> str:
         f"    set bb  [mrd_u32 {GEMM_BASE + 0x3C}]",
         f"    set fe  [mrd_u32 {GEMM_BASE + 0x4C}]",
         '    puts "RES type=gemm tag=$tag rep=$rep fmode=$fmode m=$m k=$k n=$n st=$st polls=$poll clo=$clo chi=$chi load=$ldc comp=$cpc ovl=$ovl ba=$ba bb=$bb fe=$fe"',
+        f"    if {{$poll >= {poll_limit} || (($st & 0x7) != 0x2)}} {{",
+        '      error "GEMM $tag rep=$rep failed: st=$st polls=$poll"',
+        "    }",
+        "    if {$fmode != 0 && $fe != ($m * $n)} {",
+        '      error "GEMM $tag rep=$rep fuse_elems mismatch: got=$fe exp=[expr {$m * $n}]"',
+        "    }",
         "  }",
         "  set nwords [expr {($out_bytes + 3) / 4}]",
         f'  mrd -bin -file "$out_file" {C_BASE} $nwords',
@@ -235,7 +328,7 @@ def tcl_boot_header() -> str:
         f"    mwr {SFU_BASE + 0x00} 1",
         "    set st 0",
         "    set poll 0",
-        "    while {(($st & 0x2) == 0) && ($poll < 20000)} {",
+        f"    while {{(($st & 0x2) == 0) && ($poll < {poll_limit})}} {{",
         f"      set st [mrd_u32 {SFU_BASE + 0x04}]",
         "      incr poll",
         "    }",
@@ -244,6 +337,12 @@ def tcl_boot_header() -> str:
         f"    set els [mrd_u32 {SFU_BASE + 0x2C}]",
         f"    set ccl [mrd_u32 {SFU_BASE + 0x30}]",
         '    puts "RES type=sfu tag=$tag rep=$rep smode=$smode vec_len=$vec_len num_rows=$num_rows st=$st polls=$poll tlo=$tlo thi=$thi els=$els ccl=$ccl"',
+        f"    if {{$poll >= {poll_limit} || (($st & 0x7) != 0x2)}} {{",
+        '      error "SFU $tag rep=$rep failed: st=$st polls=$poll"',
+        "    }",
+        "    if {$els != ($vec_len * $num_rows)} {",
+        '      error "SFU $tag rep=$rep elems mismatch: got=$els exp=[expr {$vec_len * $num_rows}]"',
+        "    }",
         "  }",
         "  set nwords [expr {($out_bytes + 3) / 4}]",
         f'  mrd -bin -file "$out_file" {SFU_OUT_BASE} $nwords',
@@ -275,11 +374,299 @@ def decode_xadc(row: Dict[str, str]) -> Dict[str, float]:
     return out
 
 
+def _validate_repeats(kind: str, tag: str, jrows: List[Dict[str, str]], expected_repeats: int) -> List[Dict[str, str]]:
+    if len(jrows) != expected_repeats:
+        raise RuntimeError(
+            f"{kind} {tag} repeat count mismatch: got={len(jrows)} exp={expected_repeats}"
+        )
+    reps = [int(r["rep"]) for r in jrows]
+    if len(set(reps)) != len(reps) or set(reps) != set(range(expected_repeats)):
+        raise RuntimeError(
+            f"{kind} {tag} repeat index mismatch: got={reps} exp={list(range(expected_repeats))}"
+        )
+    return sorted(jrows, key=lambda r: int(r["rep"]))
+
+
+def validate_gemm_rows(
+    job: Dict[str, Any],
+    gemm_rows: List[Dict[str, str]],
+    poll_limit: int = POLL_LIMIT,
+) -> List[Dict[str, str]]:
+    """Strictly validate per-repeat status, timeout, repeat coverage, and fused element count."""
+    tag = job["tag"]
+    expected_repeats = int(job["repeats"])
+    jrows = [r for r in gemm_rows if r.get("tag") == tag]
+    jrows = _validate_repeats("GEMM", tag, jrows, expected_repeats)
+    exp_elems = int(job["M"]) * int(job["N"])
+    for r in jrows:
+        st = int(r["st"])
+        polls = int(r["polls"])
+        if polls >= poll_limit:
+            raise RuntimeError(f"GEMM {tag} rep={r['rep']} timeout: polls={polls} limit={poll_limit}")
+        if (st & 0x7) != 0x2:
+            raise RuntimeError(
+                f"GEMM {tag} rep={r['rep']} bad STATUS={hex(st)} (expected done=1,busy=0,err=0 -> 0x2)"
+            )
+        if int(job["fmode"]) != 0:
+            fe = int(r["fe"])
+            if fe != exp_elems:
+                raise RuntimeError(
+                    f"GEMM {tag} rep={r['rep']} fuse_elems mismatch: got={fe} exp={exp_elems}"
+                )
+    return jrows
+
+
+def validate_sfu_rows(
+    job: Dict[str, Any],
+    sfu_rows: List[Dict[str, str]],
+    poll_limit: int = POLL_LIMIT,
+) -> List[Dict[str, str]]:
+    """Strictly validate per-repeat status, timeout, repeat coverage, and SFU element count."""
+    tag = job["tag"]
+    expected_repeats = int(job["repeats"])
+    jrows = [r for r in sfu_rows if r.get("tag") == tag]
+    jrows = _validate_repeats("SFU", tag, jrows, expected_repeats)
+    exp_elems = int(job["num_rows"]) * int(job["vec_len"])
+    for r in jrows:
+        st = int(r["st"])
+        polls = int(r["polls"])
+        els = int(r["els"])
+        if polls >= poll_limit:
+            raise RuntimeError(f"SFU {tag} rep={r['rep']} timeout: polls={polls} limit={poll_limit}")
+        if (st & 0x7) != 0x2:
+            raise RuntimeError(
+                f"SFU {tag} rep={r['rep']} bad STATUS={hex(st)} (expected done=1,busy=0,err=0 -> 0x2)"
+            )
+        if els != exp_elems:
+            raise RuntimeError(
+                f"SFU {tag} rep={r['rep']} elems mismatch: got={els} exp={exp_elems}"
+            )
+    return jrows
+
+
+def evaluate_bench_results(
+    out: str,
+    gemm_jobs: List[Dict[str, Any]],
+    sfu_jobs: List[Dict[str, Any]],
+    freq_mhz: float,
+    mode_all: bool,
+    elapsed_wall: float = 0.0,
+    poll_limit: int = POLL_LIMIT,
+    require_system_checks: bool = True,
+) -> Dict[str, Any]:
+    """Parse, strictly validate, and aggregate XSDB benchmark output and output binaries."""
+    rows = parse_kv_lines(out)
+    ddr_rows = [r for r in rows if r.get("type") == "ddr"]
+    ill_rows = [r for r in rows if r.get("type") == "illegal"]
+    xadc_rows = {r["tag"]: decode_xadc(r) for r in rows if r.get("type") == "xadc"}
+    gemm_rows = [r for r in rows if r.get("type") == "gemm"]
+    sfu_rows = [r for r in rows if r.get("type") == "sfu"]
+
+    # Verify DDR3 smoke
+    if require_system_checks and len(ddr_rows) != 3:
+        raise RuntimeError(f"Expected 3 DDR3 smoke records, got {len(ddr_rows)}")
+    for r in ddr_rows:
+        exp, got = int(r["exp"]), int(r["got"])
+        if exp != got:
+            raise RuntimeError(f"DDR3 mismatch at {r['addr']}: exp={hex(exp)} got={hex(got)}")
+        print(f"[PASS] DDR3 {r['addr']} = {hex(got)}")
+
+    # Verify illegal-parameter checks
+    if require_system_checks:
+        ill_tags = {r.get("tag") for r in ill_rows}
+        expected_ill = {"mode1_k0", "mode2_n257"}
+        if not expected_ill.issubset(ill_tags):
+            raise RuntimeError(f"Missing illegal param checks: exp={sorted(expected_ill)} got={sorted(ill_tags)}")
+    for r in ill_rows:
+        st = int(r["st"])
+        if st != 6:
+            raise RuntimeError(f"Illegal param {r['tag']} expected STATUS=0x6 got={hex(st)}")
+        print(f"[PASS] Illegal param {r['tag']} -> STATUS={hex(st)}")
+
+    # Verify GEMM outputs 0-LSB & collect metrics
+    gemm_summary = []
+    for job in gemm_jobs:
+        tag = job["tag"]
+        if not os.path.exists(job["out_file"]):
+            print("=== RAW XSDB OUTPUT ===")
+            print(out)
+            raise FileNotFoundError(f"Missing output file {job['out_file']}")
+        jrows = validate_gemm_rows(job, gemm_rows, poll_limit=poll_limit)
+        raw = open(job["out_file"], "rb").read()
+        raw = raw[:job["out_bytes"]]
+        got = np.frombuffer(raw, dtype=job["gold"].dtype).reshape(job["gold"].shape)
+        mism = int(np.sum(got != job["gold"]))
+        if mism != 0:
+            idx = np.argwhere(got != job["gold"])[0]
+            raise RuntimeError(
+                f"0-LSB mismatch on silicon for {tag}: {mism}/{job['gold'].size} "
+                f"first at {tuple(idx)}: got={got[tuple(idx)]} exp={job['gold'][tuple(idx)]}"
+            )
+        cycs = [(int(r["chi"]) << 32) | int(r["clo"]) for r in jrows]
+        loads = [int(r["load"]) for r in jrows]
+        comps = [int(r["comp"]) for r in jrows]
+        ovls = [int(r["ovl"]) for r in jrows]
+        ba = int(jrows[0]["ba"])
+        bb = int(jrows[0]["bb"])
+        fe = int(jrows[0]["fe"])
+        cyc_mean = float(np.mean(cycs))
+        lat_ms = cyc_mean / (freq_mhz * 1e3)
+        wr_b = job["out_bytes"]
+        tot_b = ba + bb + wr_b
+        bw_mbs = (tot_b / 1e6) / (lat_ms / 1e3)
+        bw_bclk = tot_b / cyc_mean
+        macs = job["M"] * job["K"] * job["N"]
+        gops = (2.0 * macs / 1e9) / (lat_ms / 1e3)
+
+        rec: Dict[str, Any] = {
+            "tag": tag, "fmode": job["fmode"],
+            "M": job["M"], "K": job["K"], "N": job["N"],
+            "op_count": job["op_count"],
+            "elems": int(job["gold"].size),
+            "mismatches": mism,
+            "cycles_runs": cycs,
+            "cycles_mean": cyc_mean,
+            "cycles_min": int(min(cycs)),
+            "cycles_max": int(max(cycs)),
+            "load_cycles": int(np.mean(loads)),
+            "comp_cycles": int(np.mean(comps)),
+            "overlap_cycles": int(np.mean(ovls)),
+            "bytes_a": ba, "bytes_b": bb, "bytes_out": wr_b,
+            "fuse_elems": fe,
+            "latency_ms": round(lat_ms, 5),
+            "eff_bw_mbs": round(bw_mbs, 2),
+            "eff_bw_bclk": round(bw_bclk, 3),
+            "eff_gops": round(gops, 3),
+        }
+        # Compare Mode 0 against analytical burst cost model
+        if job["fmode"] == 0 and tag.startswith("deit_"):
+            pred = predict_axi_burst_metrics(job["M"], job["K"], job["N"], tm=64, tk=32, tn=64, p=64,
+                                             a_base=A_BASE, b_base=B_BASE, c_base=C_BASE)
+            rec["model_pred_cycles"] = pred.total_cycles
+            rec["model_err_pct"] = round(100.0 * (pred.total_cycles - cyc_mean) / cyc_mean, 2)
+            rec["model_ar_tx"] = pred.ar_tx
+            rec["model_aw_tx"] = pred.aw_tx
+        gemm_summary.append(rec)
+        print(
+            f"[PASS] SILICON {tag:<24} mode={job['fmode']} {job['M']}x{job['K']}x{job['N']} "
+            f"cyc={cyc_mean:,.0f} (min={min(cycs):,},max={max(cycs):,}) "
+            f"lat={lat_ms:.3f}ms BW={bw_mbs:.1f}MB/s GOPS={gops:.2f} 0-LSB!"
+        )
+
+    # Verify standalone SFU outputs 0-LSB & collect metrics
+    sfu_summary = []
+    for job in sfu_jobs:
+        tag = job["tag"]
+        if not os.path.exists(job["out_file"]):
+            print("=== RAW XSDB OUTPUT ===")
+            print(out)
+            raise FileNotFoundError(f"Missing output file {job['out_file']}")
+        jrows = validate_sfu_rows(job, sfu_rows, poll_limit=poll_limit)
+        raw = open(job["out_file"], "rb").read()[:job["out_bytes"]]
+        got = np.frombuffer(raw, dtype=np.uint16).reshape(job["gold"].shape)
+        mism = int(np.sum(got != job["gold"]))
+        if mism != 0:
+            idx = np.argwhere(got != job["gold"])[0]
+            raise RuntimeError(f"SFU 0-LSB mismatch on silicon for {tag}: {mism}/{job['gold'].size} first={tuple(idx)}")
+        tcycs = [(int(r["thi"]) << 32) | int(r["tlo"]) for r in jrows]
+        ccycs = [int(r["ccl"]) for r in jrows]
+        cyc_mean = float(np.mean(tcycs))
+        lat_ms = cyc_mean / (freq_mhz * 1e3)
+        sfu_summary.append({
+            "tag": tag, "smode": job["smode"],
+            "num_rows": job["num_rows"], "vec_len": job["vec_len"],
+            "op_count": job["op_count"],
+            "elems": int(job["gold"].size),
+            "mismatches": mism,
+            "total_cycles_runs": tcycs,
+            "total_cycles_mean": cyc_mean,
+            "core_cycles_mean": float(np.mean(ccycs)),
+            "latency_ms": round(lat_ms, 5),
+        })
+        print(
+            f"[PASS] SILICON {tag:<24} mode={job['smode']} {job['num_rows']}x{job['vec_len']} "
+            f"total_cyc={cyc_mean:,.0f} core_cyc={np.mean(ccycs):,.0f} lat={lat_ms:.3f}ms 0-LSB!"
+        )
+
+    for tag, xd in xadc_rows.items():
+        print(
+            f"[XADC] {tag}: temp={xd['temp_c']} C, VCCINT={xd['vccint_v']} V, "
+            f"VCCAUX={xd['vccaux_v']} V, VCCBRAM={xd['vccbram_v']} V, "
+            f"VCCPINT={xd.get('vccpint_v', 0)} V, VCCPAUX={xd.get('vccpaux_v', 0)} V, "
+            f"VCCDDR={xd.get('vccddr_v', 0)} V"
+        )
+
+    # Full 12-layer DeiT-Tiny PL+DDR3 summary (if --all and all required tags are present)
+    full_model = None
+    if mode_all:
+        gmap = {r["tag"]: r for r in gemm_summary}
+        smap = {r["tag"]: r for r in sfu_summary}
+        req_g = {f"deit_{op.name}" for op in DEIT_TINY_GEMMS} | {
+            "fused_m2_qk_197x64x197", "fused_m1_fc1_197x192x768"
+        }
+        req_s = {"sfu_b0_ln_197x192"}
+        if req_g.issubset(gmap) and req_s.issubset(smap):
+            unfused_gemm_cyc = sum(gmap[f"deit_{op.name}"]["cycles_mean"] * op.count_per_infer for op in DEIT_TINY_GEMMS)
+            unfused_sfu_cyc = sum(r["total_cycles_mean"] * r["op_count"] for r in sfu_summary)
+            unfused_tot_cyc = unfused_gemm_cyc + unfused_sfu_cyc
+
+            # Fused: replace deit_mlp_fc1 + sfu_b0_ge with fused_m1_fc1_197x192x768,
+            #        replace deit_attn_qk + sfu_b0_sm with fused_m2_qk_197x64x197
+            fused_tot_cyc = (
+                gmap["deit_patch_embed"]["cycles_mean"] * 1
+                + gmap["deit_attn_qkv"]["cycles_mean"] * 12
+                + gmap["fused_m2_qk_197x64x197"]["cycles_mean"] * 36
+                + gmap["deit_attn_av"]["cycles_mean"] * 36
+                + gmap["deit_attn_proj"]["cycles_mean"] * 12
+                + gmap["fused_m1_fc1_197x192x768"]["cycles_mean"] * 12
+                + gmap["deit_mlp_fc2"]["cycles_mean"] * 12
+                + gmap["deit_cls_head"]["cycles_mean"] * 1
+                + smap["sfu_b0_ln_197x192"]["total_cycles_mean"] * 25
+            )
+            total_macs = sum(op.total_macs for op in DEIT_TINY_GEMMS)
+            unfused_ms = unfused_tot_cyc / (freq_mhz * 1e3)
+            fused_ms = fused_tot_cyc / (freq_mhz * 1e3)
+            full_model = {
+                "freq_mhz": freq_mhz,
+                "total_macs": total_macs,
+                "unfused_gemm_cycles": unfused_gemm_cyc,
+                "unfused_sfu_cycles": unfused_sfu_cyc,
+                "unfused_total_cycles": unfused_tot_cyc,
+                "unfused_ms": round(unfused_ms, 3),
+                "unfused_fps": round(1000.0 / unfused_ms, 3),
+                "unfused_eff_gops": round((2.0 * total_macs / 1e9) / (unfused_ms / 1e3), 3),
+                "fused_total_cycles": fused_tot_cyc,
+                "fused_ms": round(fused_ms, 3),
+                "fused_fps": round(1000.0 / fused_ms, 3),
+                "fused_eff_gops": round((2.0 * total_macs / 1e9) / (fused_ms / 1e3), 3),
+                "fused_speedup": round(unfused_tot_cyc / fused_tot_cyc, 4),
+            }
+            print("\n=== FULL 12-LAYER DEIT-TINY SILICON PL+DDR3 SUMMARY ===")
+            print(json.dumps(full_model, indent=2))
+
+    return {
+        "board": "ALINX AX7Z035B V2.0 (xc7z035ffg676-2)",
+        "design": "vit_soc_v3",
+        "freq_mhz": freq_mhz,
+        "mode": "all" if mode_all else "smoke",
+        "xsdb_wall_s": round(elapsed_wall, 2),
+        "ddr_checks": ddr_rows,
+        "illegal_checks": ill_rows,
+        "xadc": xadc_rows,
+        "gemm": gemm_summary,
+        "sfu": sfu_summary,
+        "full_model_12layer_pl_ddr3": full_model,
+        "raw_res_rows": rows,
+    }
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-only", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--skip-program", action="store_true")
+    ap.add_argument("--replay-log", type=str, default=None,
+                    help="Offline replay/audit a saved XSDB stdout log against existing bench_data/*.bin")
     ap.add_argument("--freq-mhz", type=float, default=150.0)
     ap.add_argument("--repeats", type=int, default=3)
     args = ap.parse_args()
@@ -290,11 +677,14 @@ def main() -> None:
     data_dir = os.path.join(BUILD_DIR, "bench_data")
     os.makedirs(data_dir, exist_ok=True)
 
-    if not args.skip_program:
-        print("Programming vit_soc_v3.bit via Vivado Hardware Manager...")
-        program_bit_via_vivado()
+    ps7_init_path = PS7_INIT_TCL
+    if not args.replay_log:
+        bit_path, ps7_init_path = check_prerequisites(args.all, args.skip_program)
+        if not args.skip_program:
+            print(f"Programming {bit_path} via Vivado Hardware Manager...")
+            program_bit_via_vivado(bit_path)
 
-    tcl = [tcl_boot_header()]
+    tcl = [tcl_boot_header(ps7_init_path, poll_limit=POLL_LIMIT)]
 
     # 1) DDR3 smoke integrity at 3 physical addresses
     for addr in (0x02000000, 0x04000000, 0x10000000):
@@ -336,10 +726,11 @@ def main() -> None:
         a_f = os.path.join(data_dir, f"{tag}_a.bin")
         b_f = os.path.join(data_dir, f"{tag}_b.bin")
         o_f = os.path.join(data_dir, f"{tag}_out.bin")
-        a.tofile(a_f)
-        b.tofile(b_f)
-        if os.path.exists(o_f):
-            os.remove(o_f)
+        if not args.replay_log:
+            a.tofile(a_f)
+            b.tofile(b_f)
+            if os.path.exists(o_f):
+                os.remove(o_f)
         if gold_override is not None:
             gold = gold_override
         elif fmode == 0:
@@ -371,13 +762,14 @@ def main() -> None:
         g_f = os.path.join(data_dir, f"{tag}_g.bin")
         b_f = os.path.join(data_dir, f"{tag}_b.bin")
         o_f = os.path.join(data_dir, f"{tag}_out.bin")
-        x_q.view(np.uint16).tofile(in_f)
-        if smode == 2:
-            assert gamma_q is not None and beta_q is not None
-            gamma_q.view(np.uint16).tofile(g_f)
-            beta_q.view(np.uint16).tofile(b_f)
-        if os.path.exists(o_f):
-            os.remove(o_f)
+        if not args.replay_log:
+            x_q.view(np.uint16).tofile(in_f)
+            if smode == 2:
+                assert gamma_q is not None and beta_q is not None
+                gamma_q.view(np.uint16).tofile(g_f)
+                beta_q.view(np.uint16).tofile(b_f)
+            if os.path.exists(o_f):
+                os.remove(o_f)
         if gold_override is not None:
             gold = gold_override
         elif smode == 0:
@@ -445,208 +837,34 @@ def main() -> None:
     tcl.append("disconnect")
     tcl.append("exit")
 
-    print(f"Launching XSDB on real AX7Z035B ({'all' if args.all else 'smoke-only'})...")
-    t0 = time.time()
-    out = run_xsdb("\n".join(tcl) + "\n", timeout_s=600)
-    elapsed_wall = time.time() - t0
-    print(f"XSDB session completed in {elapsed_wall:.1f}s")
-    if "RES " not in out:
-        print("=== RAW XSDB OUTPUT ===")
-        print(out)
-
-    rows = parse_kv_lines(out)
-    ddr_rows = [r for r in rows if r.get("type") == "ddr"]
-    ill_rows = [r for r in rows if r.get("type") == "illegal"]
-    xadc_rows = {r["tag"]: decode_xadc(r) for r in rows if r.get("type") == "xadc"}
-    gemm_rows = [r for r in rows if r.get("type") == "gemm"]
-    sfu_rows = [r for r in rows if r.get("type") == "sfu"]
-
-    # Verify DDR3 smoke
-    for r in ddr_rows:
-        exp, got = int(r["exp"]), int(r["got"])
-        if exp != got:
-            raise RuntimeError(f"DDR3 mismatch at {r['addr']}: exp={hex(exp)} got={hex(got)}")
-        print(f"[PASS] DDR3 {r['addr']} = {hex(got)}")
-
-    # Verify illegal-parameter checks
-    for r in ill_rows:
-        st = int(r["st"])
-        if st != 6:
-            raise RuntimeError(f"Illegal param {r['tag']} expected STATUS=0x6 got={hex(st)}")
-        print(f"[PASS] Illegal param {r['tag']} -> STATUS={hex(st)}")
-
-    # Verify GEMM outputs 0-LSB & collect metrics
-    gemm_summary = []
-    for job in gemm_jobs:
-        tag = job["tag"]
-        if not os.path.exists(job["out_file"]):
+    if args.replay_log:
+        print(f"Replaying XSDB log offline: {args.replay_log}")
+        with open(args.replay_log, "r", encoding="utf-8", errors="replace") as f:
+            out = f.read()
+        elapsed_wall = 0.0
+    else:
+        print(f"Launching XSDB on real AX7Z035B ({'all' if args.all else 'smoke-only'})...")
+        t0 = time.time()
+        out = run_xsdb("\n".join(tcl) + "\n", timeout_s=600)
+        elapsed_wall = time.time() - t0
+        log_path = os.path.join(BUILD_DIR, "_bench_xsdb_last.log")
+        with open(log_path, "w", encoding="utf-8") as f:
+            f.write(out)
+        print(f"XSDB session completed in {elapsed_wall:.1f}s (raw log -> {log_path})")
+        if "RES " not in out:
             print("=== RAW XSDB OUTPUT ===")
             print(out)
-            raise FileNotFoundError(f"Missing output file {job['out_file']}")
-        raw = open(job["out_file"], "rb").read()
-        raw = raw[:job["out_bytes"]]
-        got = np.frombuffer(raw, dtype=job["gold"].dtype).reshape(job["gold"].shape)
-        mism = int(np.sum(got != job["gold"]))
-        if mism != 0:
-            idx = np.argwhere(got != job["gold"])[0]
-            raise RuntimeError(
-                f"0-LSB mismatch on silicon for {tag}: {mism}/{job['gold'].size} "
-                f"first at {tuple(idx)}: got={got[tuple(idx)]} exp={job['gold'][tuple(idx)]}"
-            )
-        jrows = [r for r in gemm_rows if r["tag"] == tag]
-        for r in jrows:
-            if (int(r["st"]) & 0x6) != 0x2:
-                raise RuntimeError(f"GEMM {tag} rep={r['rep']} bad STATUS={hex(int(r['st']))}")
-        cycs = [(int(r["chi"]) << 32) | int(r["clo"]) for r in jrows]
-        loads = [int(r["load"]) for r in jrows]
-        comps = [int(r["comp"]) for r in jrows]
-        ovls = [int(r["ovl"]) for r in jrows]
-        ba = int(jrows[0]["ba"])
-        bb = int(jrows[0]["bb"])
-        fe = int(jrows[0]["fe"])
-        cyc_mean = float(np.mean(cycs))
-        lat_ms = cyc_mean / (args.freq_mhz * 1e3)
-        wr_b = job["out_bytes"]
-        tot_b = ba + bb + wr_b
-        bw_mbs = (tot_b / 1e6) / (lat_ms / 1e3)
-        bw_bclk = tot_b / cyc_mean
-        macs = job["M"] * job["K"] * job["N"]
-        gops = (2.0 * macs / 1e9) / (lat_ms / 1e3)
 
-        rec: Dict[str, Any] = {
-            "tag": tag, "fmode": job["fmode"],
-            "M": job["M"], "K": job["K"], "N": job["N"],
-            "op_count": job["op_count"],
-            "elems": int(job["gold"].size),
-            "mismatches": mism,
-            "cycles_runs": cycs,
-            "cycles_mean": cyc_mean,
-            "cycles_min": int(min(cycs)),
-            "cycles_max": int(max(cycs)),
-            "load_cycles": int(np.mean(loads)),
-            "comp_cycles": int(np.mean(comps)),
-            "overlap_cycles": int(np.mean(ovls)),
-            "bytes_a": ba, "bytes_b": bb, "bytes_out": wr_b,
-            "fuse_elems": fe,
-            "latency_ms": round(lat_ms, 5),
-            "eff_bw_mbs": round(bw_mbs, 2),
-            "eff_bw_bclk": round(bw_bclk, 3),
-            "eff_gops": round(gops, 3),
-        }
-        # Compare Mode 0 against analytical burst cost model (at 150 MHz)
-        if job["fmode"] == 0 and tag.startswith("deit_"):
-            pred = predict_axi_burst_metrics(job["M"], job["K"], job["N"], tm=64, tk=32, tn=64, p=64,
-                                             a_base=A_BASE, b_base=B_BASE, c_base=C_BASE)
-            rec["model_pred_cycles"] = pred.total_cycles
-            rec["model_err_pct"] = round(100.0 * (pred.total_cycles - cyc_mean) / cyc_mean, 2)
-            rec["model_ar_tx"] = pred.ar_tx
-            rec["model_aw_tx"] = pred.aw_tx
-        gemm_summary.append(rec)
-        print(
-            f"[PASS] SILICON {tag:<24} mode={job['fmode']} {job['M']}x{job['K']}x{job['N']} "
-            f"cyc={cyc_mean:,.0f} (min={min(cycs):,},max={max(cycs):,}) "
-            f"lat={lat_ms:.3f}ms BW={bw_mbs:.1f}MB/s GOPS={gops:.2f} 0-LSB!"
-        )
-
-    # Verify standalone SFU outputs 0-LSB & collect metrics
-    sfu_summary = []
-    for job in sfu_jobs:
-        tag = job["tag"]
-        if not os.path.exists(job["out_file"]):
-            print("=== RAW XSDB OUTPUT ===")
-            print(out)
-            raise FileNotFoundError(f"Missing output file {job['out_file']}")
-        raw = open(job["out_file"], "rb").read()[:job["out_bytes"]]
-        got = np.frombuffer(raw, dtype=np.uint16).reshape(job["gold"].shape)
-        mism = int(np.sum(got != job["gold"]))
-        if mism != 0:
-            idx = np.argwhere(got != job["gold"])[0]
-            raise RuntimeError(f"SFU 0-LSB mismatch on silicon for {tag}: {mism}/{job['gold'].size} first={tuple(idx)}")
-        jrows = [r for r in sfu_rows if r["tag"] == tag]
-        tcycs = [(int(r["thi"]) << 32) | int(r["tlo"]) for r in jrows]
-        ccycs = [int(r["ccl"]) for r in jrows]
-        cyc_mean = float(np.mean(tcycs))
-        lat_ms = cyc_mean / (args.freq_mhz * 1e3)
-        sfu_summary.append({
-            "tag": tag, "smode": job["smode"],
-            "num_rows": job["num_rows"], "vec_len": job["vec_len"],
-            "op_count": job["op_count"],
-            "elems": int(job["gold"].size),
-            "mismatches": mism,
-            "total_cycles_runs": tcycs,
-            "total_cycles_mean": cyc_mean,
-            "core_cycles_mean": float(np.mean(ccycs)),
-            "latency_ms": round(lat_ms, 5),
-        })
-        print(
-            f"[PASS] SILICON {tag:<24} mode={job['smode']} {job['num_rows']}x{job['vec_len']} "
-            f"total_cyc={cyc_mean:,.0f} core_cyc={np.mean(ccycs):,.0f} lat={lat_ms:.3f}ms 0-LSB!"
-        )
-
-    for tag, xd in xadc_rows.items():
-        print(
-            f"[XADC] {tag}: temp={xd['temp_c']} C, VCCINT={xd['vccint_v']} V, "
-            f"VCCAUX={xd['vccaux_v']} V, VCCBRAM={xd['vccbram_v']} V, "
-            f"VCCPINT={xd.get('vccpint_v', 0)} V, VCCPAUX={xd.get('vccpaux_v', 0)} V, "
-            f"VCCDDR={xd.get('vccddr_v', 0)} V"
-        )
-
-    # Full 12-layer DeiT-Tiny PL+DDR3 summary (if --all)
-    full_model = None
-    if args.all:
-        gmap = {r["tag"]: r for r in gemm_summary}
-        smap = {r["tag"]: r for r in sfu_summary}
-        unfused_gemm_cyc = sum(gmap[f"deit_{op.name}"]["cycles_mean"] * op.count_per_infer for op in DEIT_TINY_GEMMS)
-        unfused_sfu_cyc = sum(r["total_cycles_mean"] * r["op_count"] for r in sfu_summary)
-        unfused_tot_cyc = unfused_gemm_cyc + unfused_sfu_cyc
-
-        # Fused: replace deit_mlp_fc1 + sfu_b0_ge with fused_m1_fc1_197x192x768,
-        #        replace deit_attn_qk + sfu_b0_sm with fused_m2_qk_197x64x197
-        fused_tot_cyc = (
-            gmap["deit_patch_embed"]["cycles_mean"] * 1
-            + gmap["deit_attn_qkv"]["cycles_mean"] * 12
-            + gmap["fused_m2_qk_197x64x197"]["cycles_mean"] * 36
-            + gmap["deit_attn_av"]["cycles_mean"] * 36
-            + gmap["deit_attn_proj"]["cycles_mean"] * 12
-            + gmap["fused_m1_fc1_197x192x768"]["cycles_mean"] * 12
-            + gmap["deit_mlp_fc2"]["cycles_mean"] * 12
-            + gmap["deit_cls_head"]["cycles_mean"] * 1
-            + smap["sfu_b0_ln_197x192"]["total_cycles_mean"] * 25
-        )
-        total_macs = sum(op.total_macs for op in DEIT_TINY_GEMMS)
-        unfused_ms = unfused_tot_cyc / (args.freq_mhz * 1e3)
-        fused_ms = fused_tot_cyc / (args.freq_mhz * 1e3)
-        full_model = {
-            "freq_mhz": args.freq_mhz,
-            "total_macs": total_macs,
-            "unfused_gemm_cycles": unfused_gemm_cyc,
-            "unfused_sfu_cycles": unfused_sfu_cyc,
-            "unfused_total_cycles": unfused_tot_cyc,
-            "unfused_ms": round(unfused_ms, 3),
-            "unfused_fps": round(1000.0 / unfused_ms, 3),
-            "unfused_eff_gops": round((2.0 * total_macs / 1e9) / (unfused_ms / 1e3), 3),
-            "fused_total_cycles": fused_tot_cyc,
-            "fused_ms": round(fused_ms, 3),
-            "fused_fps": round(1000.0 / fused_ms, 3),
-            "fused_eff_gops": round((2.0 * total_macs / 1e9) / (fused_ms / 1e3), 3),
-            "fused_speedup": round(unfused_tot_cyc / fused_tot_cyc, 4),
-        }
-        print("\n=== FULL 12-LAYER DEIT-TINY SILICON PL+DDR3 SUMMARY ===")
-        print(json.dumps(full_model, indent=2))
-
-    result = {
-        "board": "ALINX AX7Z035B V2.0 (xc7z035ffg676-2)",
-        "design": "vit_soc_v3",
-        "freq_mhz": args.freq_mhz,
-        "mode": "all" if args.all else "smoke",
-        "xsdb_wall_s": round(elapsed_wall, 2),
-        "ddr_checks": ddr_rows,
-        "illegal_checks": ill_rows,
-        "xadc": xadc_rows,
-        "gemm": gemm_summary,
-        "sfu": sfu_summary,
-        "full_model_12layer_pl_ddr3": full_model,
-    }
+    result = evaluate_bench_results(
+        out=out,
+        gemm_jobs=gemm_jobs,
+        sfu_jobs=sfu_jobs,
+        freq_mhz=args.freq_mhz,
+        mode_all=args.all,
+        elapsed_wall=elapsed_wall,
+        poll_limit=POLL_LIMIT,
+        require_system_checks=True,
+    )
     out_json = os.path.join(BUILD_DIR, "board_bench_results.json" if args.all else "board_smoke_results.json")
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
