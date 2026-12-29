@@ -12,6 +12,7 @@ if MYPAPER_DIR not in sys.path:
     sys.path.insert(0, MYPAPER_DIR)
 
 import board_bench_vit_soc_v3 as bb  # noqa: E402
+import board_bench_vit_soc_v4 as bb4  # noqa: E402
 
 
 def _make_sys_checks() -> str:
@@ -259,6 +260,72 @@ class TestBoardBenchValidation(unittest.TestCase):
                 bb.check_prerequisites(
                     mode_all=True, skip_program=True, build_dir=bdir, sim_dir=sdir
                 )
+
+    def test_v4_boot_header_and_prerequisites(self):
+        hdr = bb4.tcl_boot_header_v4("C:/fake/ps7_init.tcl", poll_limit=20000)
+        # Holds PL in reset across ps7_init and issues post-config FPGA_RST_CTRL pulse
+        self.assertIn("mwr -force 0xF8000240 0xF", hdr)
+        self.assertIn("mwr -force 0xF8000900 0x0", hdr)
+        self.assertIn("ps7_post_config", hdr)
+        post_idx = hdr.index("ps7_post_config")
+        self.assertIn("mwr -force 0xF8000240 0xF", hdr[post_idx:])
+        self.assertIn("mwr -force 0xF8000240 0x0", hdr[post_idx:])
+        self.assertIn('error "GEMM $tag rep=$rep failed:', hdr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bdir = os.path.join(tmp, "build_v4")
+            os.makedirs(bdir)
+            with self.assertRaisesRegex(FileNotFoundError, "build_vit_soc_v4.tcl"):
+                bb4.check_prerequisites_v4(mode_all=False, skip_program=False, build_dir=bdir)
+            xsa_path = os.path.join(bdir, "vit_soc_v4.xsa")
+            with zipfile.ZipFile(xsa_path, "w") as zf:
+                zf.writestr("ps7_init.tcl", "proc ps7_init {} {}\n")
+            _, ps7_path = bb4.check_prerequisites_v4(
+                mode_all=False, skip_program=True, build_dir=bdir
+            )
+            self.assertTrue(os.path.isfile(ps7_path))
+
+    def test_v4_omits_v3_cost_model_fields_and_separates_replay_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gold = np.arange(16, dtype=np.int32).reshape(4, 4)
+            out_f = os.path.join(tmp, "deit_attn_qk_out.bin")
+            gold.tofile(out_f)
+            gemm_jobs = [{
+                "tag": "deit_attn_qk", "fmode": 0, "M": 4, "K": 4, "N": 4,
+                "out_file": out_f, "gold": gold, "out_bytes": gold.nbytes,
+                "op_count": 1, "repeats": 1,
+            }]
+            out_txt = _gemm_line("deit_attn_qk", 0, 0, 4, 4, 4, clo=1234, fe=0)
+
+            res_v3 = bb.evaluate_bench_results(
+                out_txt, gemm_jobs, [], freq_mhz=150.0, mode_all=False, require_system_checks=False
+            )
+            for k in ("model_pred_cycles", "model_err_pct", "model_ar_tx", "model_aw_tx"):
+                self.assertIn(k, res_v3["gemm"][0])
+
+            res_v4 = bb4.evaluate_bench_results_v4(
+                out_txt, gemm_jobs, [], freq_mhz=150.0, mode_all=False, require_system_checks=False,
+                tm=64, tk=32, tn=128,
+            )
+            self.assertEqual(res_v4["design"], "vit_soc_v4")
+            self.assertEqual(res_v4["tile_cfg"], {"tm": 64, "tk": 32, "tn": 128, "p": 128})
+            self.assertIn("cost_model_note", res_v4)
+            self.assertAlmostEqual(res_v4["gemm"][0]["cycles_mean"], 1234.0)
+            for k in ("model_pred_cycles", "model_err_pct", "model_ar_tx", "model_aw_tx"):
+                self.assertNotIn(k, res_v4["gemm"][0])
+
+            # Replay log defaults to *_replay.json instead of overwriting original silicon results
+            self.assertTrue(
+                bb4.resolve_out_json_v4(True, "some.log", build_dir=tmp).endswith("board_bench_results_replay.json")
+            )
+            self.assertTrue(
+                bb4.resolve_out_json_v4(False, "some.log", build_dir=tmp).endswith("board_smoke_results_replay.json")
+            )
+            self.assertTrue(
+                bb4.resolve_out_json_v4(True, None, build_dir=tmp).endswith("board_bench_results.json")
+            )
+            custom = os.path.join(tmp, "custom.json")
+            self.assertEqual(bb4.resolve_out_json_v4(True, "some.log", out_json=custom, build_dir=tmp), custom)
 
 
 if __name__ == "__main__":

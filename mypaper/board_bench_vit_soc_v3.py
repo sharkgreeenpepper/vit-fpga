@@ -453,6 +453,7 @@ def evaluate_bench_results(
     elapsed_wall: float = 0.0,
     poll_limit: int = POLL_LIMIT,
     require_system_checks: bool = True,
+    include_v3_cost_model: bool = True,
 ) -> Dict[str, Any]:
     """Parse, strictly validate, and aggregate XSDB benchmark output and output binaries."""
     rows = parse_kv_lines(out)
@@ -538,8 +539,8 @@ def evaluate_bench_results(
             "eff_bw_bclk": round(bw_bclk, 3),
             "eff_gops": round(gops, 3),
         }
-        # Compare Mode 0 against analytical burst cost model
-        if job["fmode"] == 0 and tag.startswith("deit_"):
+        # Compare Mode 0 against analytical v3 (P=64, 8B-write) burst cost model when applicable
+        if include_v3_cost_model and job["fmode"] == 0 and tag.startswith("deit_"):
             pred = predict_axi_burst_metrics(job["M"], job["K"], job["N"], tm=64, tk=32, tn=64, p=64,
                                              a_base=A_BASE, b_base=B_BASE, c_base=C_BASE)
             rec["model_pred_cycles"] = pred.total_cycles
