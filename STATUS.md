@@ -4,6 +4,19 @@
 
 ---
 
+## [2026-12-29] 阶段 B4：ALINX AX7Z035B 实物上板验证与实测分析（`vit_soc_v3 @ 150 MHz`，分支 `feat/b4-board-bringup-vit-soc-v3`）
+- **板级约束与比特流生成**：核对 ALINX 官方 `12_ddr3_pl_test/ddr3_test.xdc` 与用户手册，新增 `mypaper/constraints/ax7z035b_vit_soc_v3.xdc`（压缩比特流、`CFGBVS VCCO`、`CONFIG_VOLTAGE 3.3`、`fan_pwm_n` = `Y15` 恒低风扇常开）；更新 `mypaper/build_vit_soc_v3.tcl` 补齐 `UART1 (MIO 14..15)`、`fan_pwm_n` 与 `write_bitstream`（`launch_runs impl_1 -to_step write_bitstream` + `-include_bit`）。实测生成 `vit_soc_v3.bit`（`2,823,924 B`, `0` Errors / `0` Warnings），`PS7_ACT_FCLK0_MHZ = 150.000000`，`10,433 (6.07%)` LUT、`636` LUTMem、`8,237` FF、`49` BRAM、`80` DSP、**`WNS=+0.178 ns`、`WHS=+0.045 ns`（0 Failing Endpoints / `40,446`）**。
+- **实物硅片上板实测（`mypaper/board_bench_vit_soc_v3.py`，Digilent JTAG-HS1 `210512180081`）**：
+  - DDR3 三地址（`0x02000000/0x04000000/0x10000000`）读写通过；PR #8 非法参数拦截实板返回 `STATUS=0x6`；
+  - 全部 **15/15 项算子**（`smoke_17x33x65` + 全部 8 类 DeiT-Tiny GEMM × 3 次重复 + `Mode 1` `QK^T/FC1→GELU` + `Mode 2` `QK^T→Softmax` + 独立 `sfu_0` 227,929 真实 Block-0 元素）在真实 `150.000 MHz` 硅片与 1 GB `MT41J256M16` DDR3 上 **0-LSB 100% 一致**；
+  - 融合加速实板突破：真实 DDR3 单拍写瓶颈下 **`FC1→GELU`（`1,063,355` cyc）比单独 `FC1`（`1,285,556` cyc）快 `1.21×`、比未融合 `FC1+sfu_0` 快 `2.51×`**；**`QK^T→Softmax`（`474,857` cyc）比未融合快 `2.05×`**；`sfu_b0_ge` 在 `HP1` 单拍下慢 `9.14×`（`1,382,160` vs `151,300` cyc）；
+  - 12 层 DeiT-Tiny 纯 PL+DDR3 汇总：未融合 **`812.52 ms`（`1.231 FPS`, `3.086 GOPS`）** → 融合 **`564.51 ms`（`1.771 FPS`, `4.442 GOPS`, `1.439×`；含 `m2_sm` 尾部估算 `566.68 ms / 1.765 FPS`）**；
+  - 代价模型实板校核：读通道标定 `rd_lat = 26` cycles 后跨 8 类算子 `load_cycles` 平均误差 **`1.06%`**（最大 `4.05%`）；
+  - PS-XADC 实测：`TEMP=32.48 °C`, `VCCINT=0.9990 V`, `VCCAUX=1.7966 V`, `VCCBRAM=0.9990 V`, `VCCPINT=0.9961 V`, `VCCPAUX=1.7966 V`, `VCCDDR=1.4890 V`。
+- 归档中文报告：`mypaper/PHASE_B4_BOARD_MEASUREMENT.md`。
+
+---
+
 ## [2026-12-22] 阶段 B3：单 `DSP48E1` 打包、资源共享统一 SFU 与 `150 MHz` 片上融合 `vit_soc_v3`（分支 `feat/b3-unified-sfu-and-vit-soc-v3`）
 - **支柱 B3-1（单 `DSP48E1` `MREG+PREG` 原生打包）**：
   - `mypaper/rtl/gemm_tiled_bram.v` 在 `gen_c_lane` 内直接例化原语 `DSP48E1`（`MREG=1, PREG=1, CREG=0`）；修复 `tb_gemm_tiled_bram.sv` 等待 `glbl.GSR`（100 ns）后释放 `rstn`，8/8 用例 `BRAM_GEMM_ALL_PASS`（与基线周期数 100% 一致）。
