@@ -2,6 +2,8 @@
 
 本仓库为硕士毕业论文工程与实验代码库，围绕资源受限平台 **Xilinx Zynq-7035B（ALINX AX7Z035B V2.0，目标芯片 XC7Z035-2FFG676I，Vivado part: `xc7z035ffg676-2`）** 开展 **Vision Transformer（以 DeiT-Tiny, 224×224, batch=1 为主要目标模型）** 的 INT8 定点推理加速、存储带宽/延迟感知分块调度、PS/PL 异构协同系统集成与软硬件一致性验证。
 
+[阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，未测端到端分类帧率。
+
 ---
 
 ## 一、核心架构与技术路线

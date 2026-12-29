@@ -4,6 +4,14 @@
 
 ---
 
+## [2026-12-29] 阶段 B6 并行 SFU 与双 HP 读通路
+
+[阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，未测端到端分类帧率。
+
+Python 29 项单测与 3 组 XSim 回归通过。B5 同口径的融合 QKᵀ → Softmax 与 LayerNorm 周期占比从 57.0% 降至 16.71%，B6 计入写回尾部后为 17.47%。
+
+---
+
 ## [2026-12-29] 阶段 B5（任务 A）：多在途读突发、64B 写突发、`sfu_0` 全突发、`P=128` 融合 SoC 与 AX7Z035B 实板闭环（`vit_soc_v4 @ 150 MHz`，分支 `feat/b5-burst-write-sfu-and-p128-soc`）
 - **独立 SFU 64B 全突发封装（`mypaper/rtl/sfu_axi_burst_wrapper.v`）**：寄存器完全兼容 `0x43C10000`，读侧实现 2 槽 64B `ARLEN=7` 乒乓缓存 + 严格有界下一行预取，写侧实现解耦 Staging+TX 64B `AWLEN=0..7` 写突发合并 + 16 笔在途 `BRESP`。在真实 DDR3 延迟模型（`RD_LAT=26, WR_LAT=12`，非 64B 对齐 `0x...0006` 基址 + 金丝雀守卫）下运行 `test_sfu_axi_burst.tcl` 输出 **`SFU_BURST_ALL_PASS`**（全部 227,929 个真实 Block-0 元素 0-LSB 一致）。
 - **GEMM+SFU 多在途读突发 + 64B 写突发封装（`mypaper/rtl/gemm_sfu_burst_wrapper.v`）**：寄存器完全兼容 `0x43C00000` (`0x00..0x4C`)，读侧升级为流水化多在途 64B `ARLEN=7` 读缓存（最多 `MAX_OUTST_RD=8` 笔在途、零推测读），写侧升级为解耦 64B `AWLEN=0..7` 写突发 + 16 笔在途 `BRESP`，默认扩展至 **`64×32×128, P=128`**（`38.4 GOPS @ 150 MHz`）。运行 `test_gemm_sfu_burst.tcl`（`RD_LAT=26, WR_LAT=12`，非 64B 对齐 `C_BASE=0x60004` + 金丝雀守卫）全部 8/8 用例输出 **`B5_FUSED_ALL_PASS`**（0-LSB 一致，`AW` 事务数降 `84.5%–87.5%`，`m2_sm` 100.00% 满载 64B 写突发打包）。
