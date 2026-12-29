@@ -285,6 +285,48 @@ class TestBoardBenchValidation(unittest.TestCase):
             )
             self.assertTrue(os.path.isfile(ps7_path))
 
+    def test_v4_omits_v3_cost_model_fields_and_separates_replay_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gold = np.arange(16, dtype=np.int32).reshape(4, 4)
+            out_f = os.path.join(tmp, "deit_attn_qk_out.bin")
+            gold.tofile(out_f)
+            gemm_jobs = [{
+                "tag": "deit_attn_qk", "fmode": 0, "M": 4, "K": 4, "N": 4,
+                "out_file": out_f, "gold": gold, "out_bytes": gold.nbytes,
+                "op_count": 1, "repeats": 1,
+            }]
+            out_txt = _gemm_line("deit_attn_qk", 0, 0, 4, 4, 4, clo=1234, fe=0)
+
+            res_v3 = bb.evaluate_bench_results(
+                out_txt, gemm_jobs, [], freq_mhz=150.0, mode_all=False, require_system_checks=False
+            )
+            for k in ("model_pred_cycles", "model_err_pct", "model_ar_tx", "model_aw_tx"):
+                self.assertIn(k, res_v3["gemm"][0])
+
+            res_v4 = bb4.evaluate_bench_results_v4(
+                out_txt, gemm_jobs, [], freq_mhz=150.0, mode_all=False, require_system_checks=False,
+                tm=64, tk=32, tn=128,
+            )
+            self.assertEqual(res_v4["design"], "vit_soc_v4")
+            self.assertEqual(res_v4["tile_cfg"], {"tm": 64, "tk": 32, "tn": 128, "p": 128})
+            self.assertIn("cost_model_note", res_v4)
+            self.assertAlmostEqual(res_v4["gemm"][0]["cycles_mean"], 1234.0)
+            for k in ("model_pred_cycles", "model_err_pct", "model_ar_tx", "model_aw_tx"):
+                self.assertNotIn(k, res_v4["gemm"][0])
+
+            # Replay log defaults to *_replay.json instead of overwriting original silicon results
+            self.assertTrue(
+                bb4.resolve_out_json_v4(True, "some.log", build_dir=tmp).endswith("board_bench_results_replay.json")
+            )
+            self.assertTrue(
+                bb4.resolve_out_json_v4(False, "some.log", build_dir=tmp).endswith("board_smoke_results_replay.json")
+            )
+            self.assertTrue(
+                bb4.resolve_out_json_v4(True, None, build_dir=tmp).endswith("board_bench_results.json")
+            )
+            custom = os.path.join(tmp, "custom.json")
+            self.assertEqual(bb4.resolve_out_json_v4(True, "some.log", out_json=custom, build_dir=tmp), custom)
+
 
 if __name__ == "__main__":
     unittest.main()

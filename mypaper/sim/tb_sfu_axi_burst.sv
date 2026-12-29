@@ -61,6 +61,17 @@ module tb_sfu_axi_burst;
 
  integer ar_cnt = 0, aw_cnt = 0, rd_beats = 0, wr_beats = 0;
 
+ // Read error injection controls (driven only from initial block)
+ reg        inj_rd_force_decerr = 1'b0;
+ reg        inj_rd_addr_err_en  = 1'b0;
+ reg [31:0] inj_rd_err_addr     = 32'd0;
+ reg [2:0]  inj_rd_err_beat     = 3'd3;
+
+ // Read error tracking (driven only from Read Responder always block)
+ reg [31:0] rd_burst_base     = 32'd0;
+ reg [2:0]  rd_beat_cnt       = 3'd0;
+ integer    rd_err_beats_seen = 0;
+
  // Latency-modeled AXI4-Full Read Burst Responder
  reg        rd_act = 0;
  reg [31:0] rd_cur_addr = 0;
@@ -68,34 +79,45 @@ module tb_sfu_axi_burst;
  integer    rd_wait = 0, k;
  always @(posedge aclk) begin
   if (!aresetn) begin
-   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rdata <= 64'd0; rd_act <= 1'b0; rd_wait <= 0;
+   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rdata <= 64'd0; m_rresp <= 2'b00;
+   rd_act <= 1'b0; rd_wait <= 0; rd_burst_base <= 32'd0; rd_beat_cnt <= 3'd0; rd_err_beats_seen <= 0;
   end else if (!rd_act) begin
-   m_arready <= 1'b1; m_rvalid <= 1'b0;
+   m_arready <= 1'b1; m_rvalid <= 1'b0; m_rresp <= 2'b00;
    if (m_arvalid && m_arready) begin
     if (m_araddr[11:0] + ((m_arlen + 1) * 8) > 4096)
      $fatal(1, "AXI4 4KB read boundary violation addr=0x%08x len=%0d", m_araddr, m_arlen);
-    m_arready   <= 1'b0;
-    rd_act      <= 1'b1;
-    rd_cur_addr <= m_araddr;
-    rd_rem      <= m_arlen;
-    rd_wait     <= RD_LAT;
-    ar_cnt      <= ar_cnt + 1;
+    m_arready     <= 1'b0;
+    rd_act        <= 1'b1;
+    rd_burst_base <= m_araddr;
+    rd_cur_addr   <= m_araddr;
+    rd_rem        <= m_arlen;
+    rd_beat_cnt   <= 3'd0;
+    rd_wait       <= RD_LAT;
+    ar_cnt        <= ar_cnt + 1;
    end
   end else if (rd_wait > 0) begin
    rd_wait <= rd_wait - 1;
    if (rd_wait == 1) begin
     for (k = 0; k < 8; k = k + 1) m_rdata[8*k +: 8] <= ddr[rd_cur_addr + k];
+    m_rresp  <= (inj_rd_force_decerr ||
+                 (inj_rd_addr_err_en && (rd_burst_base == inj_rd_err_addr) && (inj_rd_err_beat == 3'd0)))
+                ? 2'b11 : 2'b00;
     m_rvalid <= 1'b1;
     m_rlast  <= (rd_rem == 8'd0);
    end
   end else if (m_rvalid && m_rready) begin
    rd_beats <= rd_beats + 1;
+   if (m_rresp[1]) rd_err_beats_seen <= rd_err_beats_seen + 1;
    if (rd_rem == 8'd0) begin
-    rd_act <= 1'b0; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_arready <= 1'b1;
+    rd_act <= 1'b0; m_rvalid <= 1'b0; m_rlast <= 1'b0; m_rresp <= 2'b00; rd_beat_cnt <= 3'd0; m_arready <= 1'b1;
    end else begin
     rd_rem      <= rd_rem - 8'd1;
+    rd_beat_cnt <= rd_beat_cnt + 3'd1;
     rd_cur_addr <= rd_cur_addr + 32'd8;
     for (k = 0; k < 8; k = k + 1) m_rdata[8*k +: 8] <= ddr[rd_cur_addr + 32'd8 + k];
+    m_rresp     <= (inj_rd_force_decerr ||
+                    (inj_rd_addr_err_en && (rd_burst_base == inj_rd_err_addr) && ((rd_beat_cnt + 3'd1) == inj_rd_err_beat)))
+                   ? 2'b11 : 2'b00;
     m_rlast     <= (rd_rem == 8'd1);
    end
   end
@@ -242,7 +264,7 @@ module tb_sfu_axi_burst;
   end
  endtask
 
- integer i;
+ integer i, ar_before, err_before, poll;
  reg [31:0] cyc, ccyc, elems, st_chk;
  reg [15:0] got, exp;
 
@@ -342,6 +364,129 @@ module tb_sfu_axi_burst;
   if (st_chk !== 32'h6) $fatal(1, "Expected STATUS=0x6 got 0x%0h", st_chk);
 
   $display("SFU_BURST_PASS edges=ok illegal_reject=0x%0h", st_chk);
+
+  // Case 5: Persistent read DECERR on 1x1 GELU @ 0x10006 (must abort without infinite retries)
+  ar_before  = ar_cnt;
+  err_before = rd_err_beats_seen;
+  inj_rd_force_decerr = 1'b1;
+  axil_write(6'h08, 32'd0);
+  axil_write(6'h0C, 32'd1);
+  axil_write(6'h10, 32'd1);
+  axil_write(6'h14, IN_ADDR);
+  axil_write(6'h18, OUT_ADDR);
+  axil_write(6'h00, 32'd1);
+  st_chk = 32'd0;
+  for (poll = 0; poll < 500 && !st_chk[1]; poll = poll + 1) axil_read(6'h04, st_chk);
+  if (st_chk !== 32'h6)
+   $fatal(1, "Case 5 persistent DECERR failed: st=0x%0h ar_delta=%0d err_beats=%0d mstate=%0d axr=%0d",
+          st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before, dut.mstate, dut.axr_state);
+  if ((ar_cnt - ar_before) != 1)
+   $fatal(1, "Case 5 expected exactly 1 AR (no retry), got %0d", ar_cnt - ar_before);
+  if ((rd_err_beats_seen - err_before) != 8)
+   $fatal(1, "Case 5 expected 8 drained DECERR beats, got %0d", rd_err_beats_seen - err_before);
+  if (dut.mstate != 0 || dut.axr_state != 0 || dut.st_valid != 0 || dut.tx_state != 0 ||
+      dut.b_inflight != 0 || dut.u_sfu.state != 0)
+   $fatal(1, "Case 5 state not clean: mstate=%0d axr=%0d st_v=%0d tx=%0d binf=%0d sfu=%0d",
+          dut.mstate, dut.axr_state, dut.st_valid, dut.tx_state, dut.b_inflight, dut.u_sfu.state);
+  inj_rd_force_decerr = 1'b0;
+  $display("SFU_BURST_PASS err_persist_decerr st=0x%0h ar=%0d err_beats=%0d",
+           st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before);
+
+  // Case 6a: Prefetch read DECERR in GELU (1x64 @ 0x10000, error on prefetched line 0x10040 beat 3)
+  for (i = 0; i < 64; i = i + 1) write_u16(32'h0001_0000 + 2*i, ge_in[i]);
+  ar_before  = ar_cnt;
+  err_before = rd_err_beats_seen;
+  inj_rd_addr_err_en = 1'b1;
+  inj_rd_err_addr    = 32'h0001_0040;
+  inj_rd_err_beat    = 3'd3;
+  axil_write(6'h08, 32'd0);
+  axil_write(6'h0C, 32'd64);
+  axil_write(6'h10, 32'd1);
+  axil_write(6'h14, 32'h0001_0000);
+  axil_write(6'h18, OUT_ADDR);
+  axil_write(6'h00, 32'd1);
+  st_chk = 32'd0;
+  for (poll = 0; poll < 500 && !st_chk[1]; poll = poll + 1) axil_read(6'h04, st_chk);
+  if (st_chk !== 32'h6)
+   $fatal(1, "Case 6a GELU prefetch DECERR failed: st=0x%0h ar_delta=%0d err_beats=%0d mstate=%0d axr=%0d",
+          st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before, dut.mstate, dut.axr_state);
+  if ((ar_cnt - ar_before) != 2)
+   $fatal(1, "Case 6a expected 2 ARs (line0 + prefetch line1), got %0d", ar_cnt - ar_before);
+  if ((rd_err_beats_seen - err_before) != 1)
+   $fatal(1, "Case 6a expected 1 DECERR beat, got %0d", rd_err_beats_seen - err_before);
+  if (dut.mstate != 0 || dut.axr_state != 0 || dut.st_valid != 0 || dut.tx_state != 0 ||
+      dut.b_inflight != 0 || dut.u_sfu.state != 0)
+   $fatal(1, "Case 6a state not clean: mstate=%0d axr=%0d st_v=%0d tx=%0d binf=%0d sfu=%0d",
+          dut.mstate, dut.axr_state, dut.st_valid, dut.tx_state, dut.b_inflight, dut.u_sfu.state);
+  $display("SFU_BURST_PASS err_prefetch_gelu st=0x%0h ar=%0d err_beats=%0d",
+           st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before);
+
+  // Case 6b: Prefetch read DECERR in Softmax (2x64 @ 0x10000, error on prefetched line 0x10040 beat 3)
+  for (i = 0; i < 2*64; i = i + 1) write_u16(32'h0001_0000 + 2*i, sm_in[i]);
+  ar_before  = ar_cnt;
+  err_before = rd_err_beats_seen;
+  axil_write(6'h08, 32'd1);
+  axil_write(6'h0C, 32'd64);
+  axil_write(6'h10, 32'd2);
+  axil_write(6'h14, 32'h0001_0000);
+  axil_write(6'h18, OUT_ADDR);
+  axil_write(6'h00, 32'd1);
+  st_chk = 32'd0;
+  for (poll = 0; poll < 500 && !st_chk[1]; poll = poll + 1) axil_read(6'h04, st_chk);
+  inj_rd_addr_err_en = 1'b0;
+  if (st_chk !== 32'h6)
+   $fatal(1, "Case 6b Softmax prefetch DECERR failed: st=0x%0h ar_delta=%0d err_beats=%0d mstate=%0d axr=%0d",
+          st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before, dut.mstate, dut.axr_state);
+  if ((ar_cnt - ar_before) != 2)
+   $fatal(1, "Case 6b expected 2 ARs (line0 + prefetch line1), got %0d", ar_cnt - ar_before);
+  if ((rd_err_beats_seen - err_before) != 1)
+   $fatal(1, "Case 6b expected 1 DECERR beat, got %0d", rd_err_beats_seen - err_before);
+  if (dut.mstate != 0 || dut.axr_state != 0 || dut.st_valid != 0 || dut.tx_state != 0 ||
+      dut.b_inflight != 0 || dut.u_sfu.state != 0)
+   $fatal(1, "Case 6b state not clean: mstate=%0d axr=%0d st_v=%0d tx=%0d binf=%0d sfu=%0d",
+          dut.mstate, dut.axr_state, dut.st_valid, dut.tx_state, dut.b_inflight, dut.u_sfu.state);
+  $display("SFU_BURST_PASS err_prefetch_softmax st=0x%0h ar=%0d err_beats=%0d",
+           st_chk, ar_cnt - ar_before, rd_err_beats_seen - err_before);
+
+  // Case 7: No-global-reset recovery across legal GELU, Softmax, and LayerNorm (0-LSB exact)
+  for (i = 0; i < 64; i = i + 1) write_u16(IN_ADDR + 2*i, ge_in[i]);
+  write_u16(OUT_ADDR - 2, 16'hBEEF);
+  write_u16(OUT_ADDR + 2*64, 16'hCAFE);
+  run_sfu_job(2'd0, 16'd64, 16'd1, IN_ADDR, OUT_ADDR, 32'd0, 32'd0, cyc, ccyc, elems);
+  if (read_u16(OUT_ADDR - 2) !== 16'hBEEF || read_u16(OUT_ADDR + 2*64) !== 16'hCAFE)
+   $fatal(1, "Case 7 GELU recovery canary corrupted!");
+  for (i = 0; i < 64; i = i + 1) begin
+   got = read_u16(OUT_ADDR + 2*i); exp = ge_gold[i];
+   if (got !== exp) $fatal(1, "Case 7 GELU recovery mismatch idx=%0d got=0x%04x exp=0x%04x", i, got, exp);
+  end
+
+  for (i = 0; i < 197; i = i + 1) write_u16(IN_ADDR + 2*i, sm_in[i]);
+  write_u16(OUT_ADDR - 2, 16'hBEEF);
+  write_u16(OUT_ADDR + 2*197, 16'hCAFE);
+  run_sfu_job(2'd1, 16'd197, 16'd1, IN_ADDR, OUT_ADDR, 32'd0, 32'd0, cyc, ccyc, elems);
+  if (read_u16(OUT_ADDR - 2) !== 16'hBEEF || read_u16(OUT_ADDR + 2*197) !== 16'hCAFE)
+   $fatal(1, "Case 7 Softmax recovery canary corrupted!");
+  for (i = 0; i < 197; i = i + 1) begin
+   got = read_u16(OUT_ADDR + 2*i); exp = sm_gold[i];
+   if (got !== exp) $fatal(1, "Case 7 Softmax recovery mismatch idx=%0d got=0x%04x exp=0x%04x", i, got, exp);
+  end
+
+  for (i = 0; i < 192; i = i + 1) begin
+   write_u16(GAM_ADDR + 2*i, ln_gamma[i]);
+   write_u16(BET_ADDR + 2*i, ln_beta[i]);
+   write_u16(IN_ADDR  + 2*i, ln_in[i]);
+  end
+  write_u16(OUT_ADDR - 2, 16'hBEEF);
+  write_u16(OUT_ADDR + 2*192, 16'hCAFE);
+  run_sfu_job(2'd2, 16'd192, 16'd1, IN_ADDR, OUT_ADDR, GAM_ADDR, BET_ADDR, cyc, ccyc, elems);
+  if (read_u16(OUT_ADDR - 2) !== 16'hBEEF || read_u16(OUT_ADDR + 2*192) !== 16'hCAFE)
+   $fatal(1, "Case 7 LayerNorm recovery canary corrupted!");
+  for (i = 0; i < 192; i = i + 1) begin
+   got = read_u16(OUT_ADDR + 2*i); exp = ln_gold[i];
+   if (got !== exp) $fatal(1, "Case 7 LayerNorm recovery mismatch idx=%0d got=0x%04x exp=0x%04x", i, got, exp);
+  end
+  $display("SFU_BURST_PASS recovery_no_global_reset=ok");
+
   $display("SFU_BURST_ALL_PASS");
   $finish;
  end

@@ -128,6 +128,8 @@ module sfu_axi_burst_wrapper #(
  reg        axi_err_sticky;
 
  // Core wires
+ reg         core_soft_rst;
+ wire        sfu_rstn = aresetn && !core_soft_rst;
  reg         core_start;
  reg         gamma_we, beta_we;
  reg  [7:0]  param_addr;
@@ -143,7 +145,7 @@ module sfu_axi_burst_wrapper #(
  wire [31:0] core_elems_done;
 
  sfu_unified #(.MAX_LEN(MAX_LEN)) u_sfu (
-  .clk(aclk), .rstn(aresetn),
+  .clk(aclk), .rstn(sfu_rstn),
   .start(core_start), .mode(reg_mode), .vec_len(reg_vec_len), .num_rows(reg_num_rows),
   .gamma_we(gamma_we), .gamma_addr(param_addr), .gamma_wdata(param_wdata),
   .beta_we(beta_we),   .beta_addr(param_addr),  .beta_wdata(param_wdata),
@@ -160,12 +162,14 @@ module sfu_axi_burst_wrapper #(
   M_PRE_BETA    = 3'd2,
   M_KICK_CORE   = 3'd3,
   M_STREAM_IN   = 3'd4,
-  M_WAIT_DONE   = 3'd5;
+  M_WAIT_DONE   = 3'd5,
+  M_ABORT       = 3'd6;
 
  localparam [1:0] AXR_IDLE = 2'd0, AXR_AR = 2'd1, AXR_R = 2'd2;
 
  reg [2:0]   mstate;
  reg [1:0]   axr_state;
+ reg         err_abort;
  reg         rd_slot_vld  [0:1];
  reg [25:0]  rd_slot_tag  [0:1];
  reg [511:0] rd_slot_data [0:1];
@@ -197,6 +201,10 @@ module sfu_axi_burst_wrapper #(
  wire        rd_phase_need = (mstate == M_PRE_GAMMA) || (mstate == M_PRE_BETA) ||
                              ((mstate == M_STREAM_IN) && (stream_rem != 32'd0));
  wire        rd_busy       = (axr_state != AXR_IDLE);
+ wire        rd_err_now    = m_axi_rvalid && m_axi_rready && m_axi_rresp[1];
+ wire        wr_err_now    = m_axi_bvalid && m_axi_bready && m_axi_bresp[1];
+ wire        err_trigger   = (mstate != M_IDLE) && (mstate != M_ABORT) && (rd_err_now || wr_err_now);
+ wire        wr_abort_now  = err_abort || err_trigger;
 
  wire [31:0] gamma_end_byte = reg_gamma_base + {15'd0, reg_vec_len, 1'b0} - 32'd1;
  wire [31:0] beta_end_byte  = reg_beta_base  + {15'd0, reg_vec_len, 1'b0} - 32'd1;
@@ -248,13 +256,15 @@ module sfu_axi_burst_wrapper #(
  wire [2:0] st_first = first_nz(st_beat_nz);
  wire [2:0] st_last  = last_nz(st_beat_nz);
 
- assign core_out_ready = wr_can_pack;
+ assign core_out_ready = wr_can_pack && !wr_abort_now;
 
  // Read + Core Control FSM
  always @(posedge aclk) begin
   if (!aresetn) begin
    mstate          <= M_IDLE;
    axr_state       <= AXR_IDLE;
+   err_abort       <= 1'b0;
+   core_soft_rst   <= 1'b0;
    rd_slot_vld[0]  <= 1'b0;
    rd_slot_vld[1]  <= 1'b0;
    rd_slot_tag[0]  <= 26'd0;
@@ -292,15 +302,14 @@ module sfu_axi_burst_wrapper #(
    beta_we    <= 1'b0;
 
    if (mstate != M_IDLE) total_cycles <= total_cycles + 64'd1;
-   if ((m_axi_rvalid && m_axi_rready && m_axi_rresp[1]) ||
-       (m_axi_bvalid && m_axi_bready && m_axi_bresp[1])) begin
+   if (rd_err_now || wr_err_now) begin
     axi_err_sticky <= 1'b1;
    end
 
    // AXI4 64B Read Burst Engine (ARLEN=7)
    case (axr_state)
     AXR_IDLE: begin
-     if (rd_phase_need) begin
+     if (rd_phase_need && !err_abort && !rd_err_now && !wr_err_now) begin
       if (!rd_hit) begin
        // Demand miss: allocate slot that does not hold current line
        axr_slot                   <= rd_fill_toggle;
@@ -343,7 +352,7 @@ module sfu_axi_burst_wrapper #(
       if (axr_beat == 3'd7) begin
        m_axi_rready           <= 1'b0;
        rd_slot_tag[axr_slot]  <= axr_tag;
-       rd_slot_vld[axr_slot]  <= !(axr_err || m_axi_rresp[1]);
+       rd_slot_vld[axr_slot]  <= !(axr_err || m_axi_rresp[1] || err_abort);
        axr_state              <= AXR_IDLE;
       end else begin
        axr_beat <= axr_beat + 3'd1;
@@ -364,6 +373,8 @@ module sfu_axi_burst_wrapper #(
       rd_slot_vld[0] <= 1'b0;
       rd_slot_vld[1] <= 1'b0;
       axi_err_sticky <= 1'b0;
+      err_abort      <= 1'b0;
+      core_soft_rst  <= 1'b0;
       total_cycles   <= 64'd0;
       if (reg_vec_len == 16'd0 || reg_num_rows == 16'd0 || reg_mode > 2'd2 ||
           ((reg_mode != 2'd0) && (reg_vec_len > MAX_LEN[15:0]))) begin
@@ -447,8 +458,33 @@ module sfu_axi_burst_wrapper #(
      end
     end
 
+    M_ABORT: begin
+     core_in_valid  <= 1'b0;
+     core_soft_rst  <= 1'b1;
+     rd_slot_vld[0] <= 1'b0;
+     rd_slot_vld[1] <= 1'b0;
+     if (!rd_busy && !wr_busy_all) begin
+      core_soft_rst <= 1'b0;
+      err_abort     <= 1'b0;
+      done_sticky   <= 1'b1;
+      mstate        <= M_IDLE;
+     end
+    end
+
     default: mstate <= M_IDLE;
    endcase
+
+   if (err_trigger) begin
+    err_abort      <= 1'b1;
+    core_soft_rst  <= 1'b1;
+    core_start     <= 1'b0;
+    gamma_we       <= 1'b0;
+    beta_we        <= 1'b0;
+    core_in_valid  <= 1'b0;
+    rd_slot_vld[0] <= 1'b0;
+    rd_slot_vld[1] <= 1'b0;
+    mstate         <= M_ABORT;
+   end
   end
  end
 
@@ -510,17 +546,21 @@ module sfu_axi_burst_wrapper #(
     TX_IDLE: begin end
 
     TX_PREP: begin
-     m_axi_awaddr  <= {tx_tag, tx_first, 3'b000};
-     m_axi_awlen   <= {5'd0, (tx_last - tx_first)};
-     m_axi_awvalid <= 1'b1;
-     m_axi_wdata   <= tx_data[tx_first];
-     m_axi_wstrb   <= tx_strb[tx_first];
-     m_axi_wlast   <= (tx_first == tx_last);
-     m_axi_wvalid  <= 1'b1;
-     tx_idx        <= tx_first;
-     tx_aw_done    <= 1'b0;
-     tx_w_done     <= 1'b0;
-     tx_state      <= TX_SEND;
+     if (wr_abort_now) begin
+      tx_state <= TX_IDLE;
+     end else begin
+      m_axi_awaddr  <= {tx_tag, tx_first, 3'b000};
+      m_axi_awlen   <= {5'd0, (tx_last - tx_first)};
+      m_axi_awvalid <= 1'b1;
+      m_axi_wdata   <= tx_data[tx_first];
+      m_axi_wstrb   <= tx_strb[tx_first];
+      m_axi_wlast   <= (tx_first == tx_last);
+      m_axi_wvalid  <= 1'b1;
+      tx_idx        <= tx_first;
+      tx_aw_done    <= 1'b0;
+      tx_w_done     <= 1'b0;
+      tx_state      <= TX_SEND;
+     end
     end
 
     TX_SEND: begin
@@ -548,7 +588,13 @@ module sfu_axi_burst_wrapper #(
    endcase
 
    // Staging 64B Coalescer & Handoff
-   if (core_out_valid && wr_can_pack) begin
+   if (wr_abort_now) begin
+    st_valid <= 1'b0;
+    for (bi = 0; bi < 8; bi = bi + 1) begin
+     st_data[bi] <= 64'd0;
+     st_strb[bi] <= 8'd0;
+    end
+   end else if (core_out_valid && wr_can_pack) begin
     wr_byte_ptr <= wr_byte_ptr + 32'd2;
     wr_rem      <= wr_rem - 32'd1;
     if (!st_valid) begin

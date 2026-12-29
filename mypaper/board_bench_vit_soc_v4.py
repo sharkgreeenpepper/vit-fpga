@@ -132,12 +132,63 @@ def tcl_boot_header_v4(ps7_init_tcl: str = PS7_INIT_TCL, poll_limit: int = v3.PO
     return base.replace(needle, patched, 1)
 
 
+def evaluate_bench_results_v4(
+    out: str,
+    gemm_jobs: List[Dict[str, Any]],
+    sfu_jobs: List[Dict[str, Any]],
+    freq_mhz: float,
+    mode_all: bool,
+    elapsed_wall: float = 0.0,
+    poll_limit: int = v3.POLL_LIMIT,
+    require_system_checks: bool = True,
+    tm: int = 64,
+    tk: int = 32,
+    tn: int = 128,
+) -> Dict[str, Any]:
+    """Evaluate vit_soc_v4 results without attaching v3 (P=64, 8B-write) cost-model predictions."""
+    result = v3.evaluate_bench_results(
+        out=out,
+        gemm_jobs=gemm_jobs,
+        sfu_jobs=sfu_jobs,
+        freq_mhz=freq_mhz,
+        mode_all=mode_all,
+        elapsed_wall=elapsed_wall,
+        poll_limit=poll_limit,
+        require_system_checks=require_system_checks,
+        include_v3_cost_model=False,
+    )
+    result["design"] = "vit_soc_v4"
+    result["tile_cfg"] = {"tm": tm, "tk": tk, "tn": tn, "p": 128}
+    result["cost_model_note"] = (
+        "Omitted v3 P=64/8B-write analytical cost-model fields until a v4 "
+        "multi-outstanding-read/64B-write-burst model is calibrated; measured silicon cycles are preserved verbatim."
+    )
+    return result
+
+
+def resolve_out_json_v4(
+    mode_all: bool,
+    replay_log: Optional[str],
+    out_json: Optional[str] = None,
+    build_dir: str = BUILD_DIR,
+) -> str:
+    """Choose output JSON path without overwriting raw silicon results during --replay-log."""
+    if out_json:
+        return out_json
+    if replay_log:
+        fname = "board_bench_results_replay.json" if mode_all else "board_smoke_results_replay.json"
+    else:
+        fname = "board_bench_results.json" if mode_all else "board_smoke_results.json"
+    return os.path.join(build_dir, fname)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--smoke-only", action="store_true")
     ap.add_argument("--all", action="store_true")
     ap.add_argument("--skip-program", action="store_true")
     ap.add_argument("--replay-log", type=str, default=None)
+    ap.add_argument("--out-json", type=str, default=None)
     ap.add_argument("--freq-mhz", type=float, default=150.0)
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--tm", type=int, default=64)
@@ -325,7 +376,7 @@ def main() -> None:
             print("=== RAW XSDB OUTPUT ===")
             print(out)
 
-    result = v3.evaluate_bench_results(
+    result = evaluate_bench_results_v4(
         out=out,
         gemm_jobs=gemm_jobs,
         sfu_jobs=sfu_jobs,
@@ -334,10 +385,12 @@ def main() -> None:
         elapsed_wall=elapsed_wall,
         poll_limit=v3.POLL_LIMIT,
         require_system_checks=True,
+        tm=args.tm,
+        tk=args.tk,
+        tn=args.tn,
     )
-    result["design"] = "vit_soc_v4"
-    result["tile_cfg"] = {"tm": args.tm, "tk": args.tk, "tn": args.tn, "p": 128}
-    out_json = os.path.join(BUILD_DIR, "board_bench_results.json" if args.all else "board_smoke_results.json")
+    out_json = resolve_out_json_v4(args.all, args.replay_log, out_json=args.out_json, build_dir=BUILD_DIR)
+    os.makedirs(os.path.dirname(os.path.abspath(out_json)), exist_ok=True)
     with open(out_json, "w", encoding="utf-8") as f:
         json.dump(result, f, indent=2, ensure_ascii=False)
     print(f"Saved silicon results -> {out_json}")
