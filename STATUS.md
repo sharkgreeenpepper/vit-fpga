@@ -4,6 +4,20 @@
 
 ---
 
+## [2026-12-29] 阶段 B5（任务 A）：多在途读突发、64B 写突发、`sfu_0` 全突发、`P=128` 融合 SoC 与 AX7Z035B 实板闭环（`vit_soc_v4 @ 150 MHz`，分支 `feat/b5-burst-write-sfu-and-p128-soc`）
+- **独立 SFU 64B 全突发封装（`mypaper/rtl/sfu_axi_burst_wrapper.v`）**：寄存器完全兼容 `0x43C10000`，读侧实现 2 槽 64B `ARLEN=7` 乒乓缓存 + 严格有界下一行预取，写侧实现解耦 Staging+TX 64B `AWLEN=0..7` 写突发合并 + 16 笔在途 `BRESP`。在真实 DDR3 延迟模型（`RD_LAT=26, WR_LAT=12`，非 64B 对齐 `0x...0006` 基址 + 金丝雀守卫）下运行 `test_sfu_axi_burst.tcl` 输出 **`SFU_BURST_ALL_PASS`**（全部 227,929 个真实 Block-0 元素 0-LSB 一致）。
+- **GEMM+SFU 多在途读突发 + 64B 写突发封装（`mypaper/rtl/gemm_sfu_burst_wrapper.v`）**：寄存器完全兼容 `0x43C00000` (`0x00..0x4C`)，读侧升级为流水化多在途 64B `ARLEN=7` 读缓存（最多 `MAX_OUTST_RD=8` 笔在途、零推测读），写侧升级为解耦 64B `AWLEN=0..7` 写突发 + 16 笔在途 `BRESP`，默认扩展至 **`64×32×128, P=128`**（`38.4 GOPS @ 150 MHz`）。运行 `test_gemm_sfu_burst.tcl`（`RD_LAT=26, WR_LAT=12`，非 64B 对齐 `C_BASE=0x60004` + 金丝雀守卫）全部 8/8 用例输出 **`B5_FUSED_ALL_PASS`**（0-LSB 一致，`AW` 事务数降 `84.5%–87.5%`，`m2_sm` 100.00% 满载 64B 写突发打包）。
+- **全系统 `vit_soc_v4`（`P=128, 64×32×128 @ 150 MHz`）综合、布局布线与比特流生成（`mypaper/build_vit_soc_v4.tcl`）**：导出 `vit_soc_v4.bit`（`4,572,896 B`, `0` Errors / `0` Warnings）、`vit_soc_v4.xsa`（`1,128,938 B`，含 `.bit`）与 `ps7_init.tcl`。实测资源与时序：**`16,344 (9.51%)` Slice LUTs**、`644 (0.91%)` LUTMem、`13,984 (4.07%)` FF、`89 (17.80%)` BRAM Tile、`144 (16.00%)` DSP48E1、**`WNS=+0.131 ns`、`WHS=+0.053 ns`、`WPWS=+2.565 ns`（`0` Failing Endpoints / `67,849`）**，无向量估算总功耗 `2.441 W`（PS7 `1.543 W` + PL 动态 `0.673 W` + Static `0.225 W`）。
+- **ALINX AX7Z035B V2.0 实物硅片上板实测（`mypaper/board_bench_vit_soc_v4.py`，Digilent JTAG-HS1 `210512180081`）**：
+  - 定位并修复 Zynq-7000 `150 MHz` 下 `ps7_post_config` 电平转换使能与 PL 复位时序问题（`tcl_boot_header_v4` 在 `ps7_init` 前拉低 `LVL_SHFTR_EN` 并保持 `FPGA_RST_CTRL=0xF`，`ps7_post_config` 后显式脉冲 `FPGA_RST_CTRL=0xF→0x0`，冷启动烧录 `--smoke-only` 与全量 `--all` 均 100% 稳定通过）；
+  - 全部 **15/15 项算子 × 3 次重复**（含 3 地址 DDR3、非法参数 `STATUS=0x6`、全部 8 类 GEMM、Mode 1/2 融合与 227,929 真实 Block-0 SFU 元素）在真实 `150.000 MHz` 硅片与 1 GB `MT41J256M16` DDR3 上 **0-LSB 100% 一致**；
+  - 实板单算子性能跃升：8 类 GEMM 较 B4 提速 **`1.96×–3.52×`**（`load_cyc` 降 **`2.99×–4.88×`**，有效 DDR3 带宽达 **`322–461 MB/s`**，`mlp_fc2` / `patch_embed` 达 **`19.74 / 19.67 GOPS`**）；独立 `sfu_0` `LayerNorm / Softmax / GELU` 实板分别提速 **`1.90× / 2.39× / 7.49×`**（与 XSim 模型偏差仅 `-0.05% ~ +0.06%`）；
+  - 12 层 DeiT-Tiny 纯 PL+DDR3 实板汇总：未融合 `812.52 → 316.58 ms`（`1.231 → 3.159 FPS`, `7.920 GOPS`, **`2.57×`**）；融合 `564.51 → 307.20 ms`（`1.771 → 3.255 FPS`, `8.162 GOPS`, **`1.84×`**；含 `m2_sm` 尾部估算 `309.38 ms / 3.232 FPS`, `1.83×`）；全部 122 次 GEMM 仅占 `131.98 ms (43.0%)`，串行 `Softmax + LayerNorm` 合计占 **`175.22 ms (57.0%)`** 成为首要实板瓶颈；
+  - PS-XADC 实板遥测：`idle 31.25 °C / load 31.38 °C`，`VCCINT=0.9990 V`、`VCCBRAM=0.9990 V`、`VCCDDR=1.4890 V`。
+- 新增 `board_bench_vit_soc_v4.py` 离线单测覆盖（`vit_z7035/tests/test_board_bench_validation.py`），全套 `unittest` 回归通过；归档中文报告：`mypaper/PHASE_B5_BURST_P128_SOC.md`。
+
+---
+
 ## [2026-12-29] 阶段 B4：ALINX AX7Z035B 实物上板验证与实测分析（`vit_soc_v3 @ 150 MHz`，分支 `feat/b4-board-bringup-vit-soc-v3`）
 - **板级约束与比特流生成**：核对 ALINX 官方 `12_ddr3_pl_test/ddr3_test.xdc` 与用户手册，新增 `mypaper/constraints/ax7z035b_vit_soc_v3.xdc`（压缩比特流、`CFGBVS VCCO`、`CONFIG_VOLTAGE 3.3`、`fan_pwm_n` = `Y15` 恒低风扇常开）；更新 `mypaper/build_vit_soc_v3.tcl` 补齐 `UART1 (MIO 14..15)`、`fan_pwm_n` 与 `write_bitstream`（`launch_runs impl_1 -to_step write_bitstream` + `-include_bit`）。实测生成 `vit_soc_v3.bit`（`2,823,924 B`, `0` Errors / `0` Warnings），`PS7_ACT_FCLK0_MHZ = 150.000000`，`10,433 (6.07%)` LUT、`636` LUTMem、`8,237` FF、`49` BRAM、`80` DSP、**`WNS=+0.178 ns`、`WHS=+0.045 ns`（0 Failing Endpoints / `40,446`）**。
 - **实物硅片上板实测（`mypaper/board_bench_vit_soc_v3.py`，Digilent JTAG-HS1 `210512180081`）**：
