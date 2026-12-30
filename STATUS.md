@@ -4,6 +4,13 @@
 
 ---
 
+## [2026-12-30] 阶段 B7  ARM 裸机整网实测与独立校准
+
+- Windows 安装 Arm GNU 12.2.1，生成 Cortex-A9 hard-float ELF。复用 B6 的 175 MHz 比特流和隔离复位流程，HP0/1/2 的 AFI 读队列均为零。
+- 两张 ImageNet val 图分别烧录，每张两种模式交替各 3 轮。未融合 1715.33 ms，融合 1302.30 ms，按 DDR patch 至 Top-1 计时。共 12,000 个 logits 与各自的量化参考数值相等。图 293 未融合预测 0，FP32 预测 391。详见 [B7 报告](mypaper/PHASE_B7_ARM_E2E_AND_CALIB.md)。
+- 从 Imagenette 原尺寸训练图中筛选 128 张，与 50,000 张 val 的文件及解码像素哈希交集均为零。[12 层移位](vit_z7035/p2_calib_train128_manifest.json)仍为 `4,4,3,3,3,4,4,4,4,4,4,4`，未重跑 50k。校准与 ARM 对称量化是两个独立实验。
+- 在 `vit_z7035` 下运行 `python -m unittest discover -s tests -v`，36 项通过。未改 RTL 或 SoC，未新增 XSim、综合、布线及整板功耗结果。
+
 ## [2026-12-29] 阶段 B6 并行 SFU 与双 HP 读通路
 
 [阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，未测端到端分类帧率。

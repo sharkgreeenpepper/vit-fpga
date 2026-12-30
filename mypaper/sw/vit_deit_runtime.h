@@ -1,6 +1,6 @@
 /*
  * End-to-end 12-layer DeiT-Tiny (224x224, patch=16, batch=1) Bare-Metal Inference Runtime
- * for vit_soc_v2 (PS7 + GEMM Burst @ 0x43C00000/HP0 + Fixed-Point SFU @ 0x43C10000/HP1).
+ * for vit_soc_v5 (PS7 + GEMM Burst @ 0x43C00000/HP0 + Fixed-Point SFU @ 0x43C10000/HP1).
  * Target board: ALINX AX7Z035B V2.0 (XC7Z035-2FFG676I / xc7z035ffg676-2).
  */
 #ifndef VIT_DEIT_RUNTIME_H
@@ -29,6 +29,11 @@
 #define REG_GEMM_BYTES_A    0x38U
 #define REG_GEMM_BYTES_B    0x3CU
 
+#define REG_FUSE_MODE       0x40U
+#define REG_RQ_MULT         0x44U
+#define REG_RQ_SHIFT        0x48U
+#define REG_FUSE_ELEMS      0x4CU
+
 /* SFU AXI4-Lite registers */
 #define SFU_MODE_GELU       0U
 #define SFU_MODE_SOFTMAX    1U
@@ -52,6 +57,7 @@ typedef struct {
     uint64_t gemm_bytes_total;
     uint64_t sfu_cycles_total;
     uint64_t sfu_elems_total;
+    uint64_t t_e2e, t_pl_gemm, t_pl_sfu, t_arm_post_quant, t_cache_maint;
     uint32_t gemm_calls;
     uint32_t sfu_calls;
     int32_t  pred_class;
@@ -61,7 +67,7 @@ typedef struct {
 typedef struct {
     const uint8_t *weights_ddr;   /* Loaded deit_tiny_weights.bin base */
     uint8_t       *scratch_a;     /* >= 197 * 768 bytes */
-    uint8_t       *scratch_b;     /* >= 197 * 64 bytes (for QK^T / AV dynamic B) */
+    uint8_t       *scratch_b;     /* >= 224 * 768 bytes (including FC1 bias rows) */
     int32_t       *scratch_c;     /* >= 197 * 768 * 4 bytes */
     int16_t       *sfu_in;        /* >= 197 * 768 * 2 bytes (Q7.8) */
     uint16_t      *sfu_out;       /* >= 197 * 768 * 2 bytes (Q7.8 or UQ0.15) */
@@ -72,7 +78,8 @@ typedef struct {
     float         *logits;        /* 1000 floats */
     uint8_t        tile_tm;       /* e.g. 32 or 64 */
     uint8_t        tile_tk;       /* e.g. 32 */
-    uint8_t        tile_tn;       /* e.g. 64 */
+    uint8_t        tile_tn;       /* 128 */
+    uint8_t        fused;         /* 1 requires shared FC1 weight scale */
 } vit_runtime_ctx_t;
 
 int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768,

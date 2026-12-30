@@ -1,7 +1,7 @@
 /*
  * Host regression test for vit_deit_tiny_infer dispatch counts using mocked
  * AXI registers (-DVIT_SYNTAX_CHECK). Verifies scheduling counts only
- * (122 GEMM / 73 SFU), NOT hardware numerics or board performance.
+ * (122 GEMM / 73 or 25 SFU), NOT hardware numerics or board performance.
  */
 #include "vit_deit_runtime.h"
 #include "vit_model_layout.h"
@@ -14,10 +14,10 @@ int main(void)
     uint8_t *weights = (uint8_t *)calloc(VIT_WEIGHTS_TOTAL_BYTES, 1U);
     float *img = (float *)calloc(196U * 768U, sizeof(float));
 
-    vit_runtime_ctx_t ctx;
+    vit_runtime_ctx_t ctx = {0};
     ctx.weights_ddr = weights;
     ctx.scratch_a   = (uint8_t *)calloc(197U * 768U, 1U);
-    ctx.scratch_b   = (uint8_t *)calloc(197U * 64U, 1U);
+    ctx.scratch_b   = (uint8_t *)calloc(224U * 768U, 1U);
     ctx.scratch_c   = (int32_t *)calloc(197U * 768U, sizeof(int32_t));
     ctx.sfu_in      = (int16_t *)calloc(197U * 768U, sizeof(int16_t));
     ctx.sfu_out     = (uint16_t *)calloc(197U * 768U, sizeof(uint16_t));
@@ -28,7 +28,7 @@ int main(void)
     ctx.logits      = (float *)calloc(1000U, sizeof(float));
     ctx.tile_tm     = 64U;
     ctx.tile_tk     = 32U;
-    ctx.tile_tn     = 64U;
+    ctx.tile_tn     = 128U;
 
     if (!weights || !img || !ctx.scratch_a || !ctx.scratch_b || !ctx.scratch_c ||
         !ctx.sfu_in || !ctx.sfu_out || !ctx.x_buf || !ctx.qkv_buf ||
@@ -52,6 +52,14 @@ int main(void)
                stats.gemm_calls, stats.sfu_calls);
     }
 
+    ctx.fused = 1;
+    for (int i = 0; i < 12; ++i) {
+        float *scales = (float *)(weights + VIT_BLOCK_OFFSETS[i].fc1_w_scale);
+        for (int j = 0; j < 768; ++j) scales[j] = 0.01f;
+    }
+    rc = vit_deit_tiny_infer(&ctx, img, &stats);
+    if (rc || stats.gemm_calls != 122 || stats.sfu_calls != 25)
+        exit_code = 1;
     free(weights);
     free(img);
     free(ctx.scratch_a);

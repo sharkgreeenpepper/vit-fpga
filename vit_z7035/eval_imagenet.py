@@ -11,9 +11,11 @@ Supports:
 - --self-test verifies 0-LSB Torch SFU == sfu_fixed.py and B=1/B=2 == forward_deit_tiny
 """
 import argparse
+import hashlib
 import json
 import os
 import time
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
@@ -22,6 +24,7 @@ import torch.nn.functional as F
 from PIL import Image
 from torchvision import datasets, transforms
 
+from train_calibration import independent_subset, UnlabeledImages
 from deit_tiny_quant import (
     cosine_sim,
     forward_deit_tiny,
@@ -372,7 +375,8 @@ def forward_deit_batch_prepared(img_nchw: torch.Tensor, pw: PreparedWeights, mod
 
 @torch.no_grad()
 def calibrate_p2_shifts(ds, pw: PreparedWeights, num_samples: int = 128,
-                        batch_size: int = 32, candidates: Tuple[int, ...] = (0, 1, 2, 3, 4, 5)) -> List[int]:
+                        batch_size: int = 32, candidates: Tuple[int, ...] = (0, 1, 2, 3, 4, 5),
+                        *, mse_log: Optional[List[Dict[int, float]]] = None) -> List[int]:
     """Calibrate per-block power-of-2 Softmax split shift k_l (t = amax / 2^k_l, k=0 == uniform [0,amax])
     on an unlabeled strided subset by minimizing per-block Attention output MSE vs FP32.
     """
@@ -424,6 +428,8 @@ def calibrate_p2_shifts(ds, pw: PreparedWeights, num_samples: int = 128,
                 tot_mse += float(torch.mean((out_q - ref_heads[h]) ** 2).item())
             mse_by_k[kc] = tot_mse / 3.0
 
+        if mse_log is not None:
+            mse_log.append(mse_by_k)
         best_k = min(mse_by_k, key=mse_by_k.get)
         best_shifts.append(best_k)
         mse_str = " ".join(f"k={kc}:{mse_by_k[kc]:.2e}" for kc in candidates)
@@ -534,7 +540,21 @@ def evaluate_dataset(args) -> None:
         p2_shifts = [int(v.strip()) for v in args.p2_shifts.split(",")]
         assert len(p2_shifts) == 12
     elif args.calib_p2_samples > 0:
-        p2_shifts = calibrate_p2_shifts(ds, pw, num_samples=args.calib_p2_samples, batch_size=min(32, args.batch_size))
+        calib_ds = ds
+        mse_log = []
+        if args.calib_dir:
+            validation = ([Path(ds.root) / name for name in ds.files] if args.labels_file
+                          else [Path(path) for path, _ in ds.samples])
+            files, manifest = independent_subset(args.calib_dir, args.calib_p2_samples, validation)
+            calib_ds = UnlabeledImages(files, tfm)
+            print(f"[calib-p2] verified disjoint from {len(validation)} validation images", flush=True)
+        p2_shifts = calibrate_p2_shifts(calib_ds, pw, num_samples=args.calib_p2_samples,
+                                        batch_size=min(32, args.batch_size), mse_log=mse_log)
+        if args.calib_manifest:
+            manifest.update(source=Path(args.calib_dir).resolve().name,
+                            weights_sha256=hashlib.sha256(Path(args.weights).read_bytes()).hexdigest(),
+                            crop_pct=args.crop_pct, p2_shifts=p2_shifts, mse_by_k=mse_log)
+            Path(args.calib_manifest).write_text(json.dumps(manifest, indent=2, allow_nan=False) + "\n", encoding="utf8")
         if args.calib_only:
             return
     elif "p2twin_int8_hw_sfu" in args.modes:
@@ -665,11 +685,18 @@ def main():
     ap.add_argument("--modes", nargs="+", default=["fp32", "uniform_int8", "twin_int8", "twin_int8_hw_sfu"])
     ap.add_argument("--calib-p2-samples", type=int, default=0, help="Unlabeled calibration images for p2twin shifts")
     ap.add_argument("--eval-calib-subset", type=int, default=0, help="Evaluate only the exact strided N calibration subset")
+    ap.add_argument("--calib-dir", help="独立无标签训练图像目录，校验全部 val 的文件与 RGB 哈希")
+    ap.add_argument("--calib-manifest", help="保存独立校准样本、验证集摘要和 12 层移位")
     ap.add_argument("--calib-only", action="store_true", help="Exit after printing calibrated --p2-shifts")
     ap.add_argument("--p2-shifts", type=str, default=None, help="Comma-separated 12 power-of-2 Softmax shift integers")
     ap.add_argument("--self-test", action="store_true")
     args = ap.parse_args()
 
+    if args.calib_manifest and not args.calib_dir:
+        ap.error("--calib-manifest requires --calib-dir")
+    if args.calib_dir and (not args.data_dir or args.self_test or args.calib_p2_samples <= 0
+                           or args.p2_shifts or args.eval_calib_subset):
+        ap.error("独立校准需要 val 和正样本数，不能同时指定移位、自测或 val 子集评估")
     if args.self_test or not args.data_dir:
         run_self_test(args.weights)
     else:

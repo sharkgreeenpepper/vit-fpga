@@ -29,7 +29,9 @@
   - 已生成 `vit_soc_v3.bit` 并通过 JTAG 完成 AX7Z035B 实物烧录与 **15/15 算子 0-LSB 实板验证**（含全部 8 类 GEMM、Mode 1/2 融合、227,929 真实 Block-0 SFU 元素、PS-XADC 温度/电压遥测与代价模型 `rd_lat=26` 标定 `1.06%` 误差），12 层 DeiT-Tiny 纯 PL+DDR3 实测 **`812.52 → 564.51 ms`（`1.231 → 1.771 FPS`, `4.442 GOPS`, `1.439×`）**，报告见 `mypaper/PHASE_B4_BOARD_MEASUREMENT.md`。
 - [ ] **后续进阶（阶段 B5，冲击 `7–10+ FPS` 与完整软件/功耗实测）**：
   - [x] **任务 A（RTL 突发优化、`P=128` 扩展与 `vit_soc_v4 @ 150 MHz` 实物实测）**：已完成 `sfu_axi_burst_wrapper.v`、`gemm_sfu_burst_wrapper.v` 与 `build_vit_soc_v4.tcl`（`WNS=+0.131 ns`, `0` 违例），并完成 AX7Z035B 实物硅片 **15 项算子最终输出 0-LSB 实测**（`board_bench_vit_soc_v4.py`，冒烟 1 次、其余 14 项各 3 次）：12 层 DeiT-Tiny 纯 PL+DDR3 达到 **`307.20 ms / 3.255 FPS / 8.162 GOPS`**（相对 B4 未融合提速 `2.57×`、融合提速 `1.84×`；其中其余 74 次 GEMM + 12 次 `FC1→GELU` 占 `43.0%`，36 次融合 `QK^T→Requant→Softmax` 与 25 次独立 `LayerNorm` 合计占寄存器加权周期的 `57.0%`），报告见 `mypaper/PHASE_B5_BURST_P128_SOC.md`。
-  - [ ] **任务 B（ARM 裸机端到端推理、外接 DC 12V 功耗实测与 `ImageNet train` 无重叠校准）**：安装 `arm-none-eabi-gcc`（Vitis Embedded）编译 `sw/vit_deit_runtime.c` 实测 PS 端软件调度开销，外接 DC 12V 直流功率计/程控电源采集真实整板功耗（GOPS/W），补充阶段计数器精确拆分纯非线性与 GEMM/等待/重叠开销，并推进并行非线性 / 在线 Flash-Softmax 融合突破 `QK^T→Softmax` + `LayerNorm`（合计 `57.0%`）瓶颈。
+  - [x] **任务 B 的 ARM 整网实测与无重叠校准**已完成。[B7](mypaper/PHASE_B7_ARM_E2E_AND_CALIB.md) 记录 Cortex-A9 上未融合与融合各 6 帧的分项耗时、logits 核验和 128 张独立训练图筛选。B6 已完成并行 SFU 与重叠计数器。
+  - [ ] **外接 DC 12V 功耗实测**仍待使用直流功率计或程控电源，同步记录空闲及推理功率后再核算 GOPS/W。
+  - [ ] **降低 PS 软件耗时**。优先分析激活量化、张量重排与残差操作，保持逐轮 logits 核验。
 
 ---
 

@@ -2,7 +2,9 @@
 
 本仓库为硕士毕业论文工程与实验代码库，围绕资源受限平台 **Xilinx Zynq-7035B（ALINX AX7Z035B V2.0，目标芯片 XC7Z035-2FFG676I，Vivado part: `xc7z035ffg676-2`）** 开展 **Vision Transformer（以 DeiT-Tiny, 224×224, batch=1 为主要目标模型）** 的 INT8 定点推理加速、存储带宽/延迟感知分块调度、PS/PL 异构协同系统集成与软硬件一致性验证。
 
-[阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，未测端到端分类帧率。
+[阶段 B7 实验报告](mypaper/PHASE_B7_ARM_E2E_AND_CALIB.md)记录了 AX7Z035B 的 12 层实板推理。两张真实图片各交替运行两种模式 3 轮，DDR patch 到 Top-1 的平均延迟从 **1715.33 ms** 降到 **1302.30 ms**。全部 12 轮的 logits 与各自的 Python 量化参考逐项相等。独立的 [128 张训练图校准](vit_z7035/p2_calib_train128_manifest.json)排除了与全量 val 相同的文件和解码像素，12 层移位与原序列一致。
+
+[阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，该估计不含 ARM 软件开销。
 
 ---
 
@@ -32,7 +34,7 @@ big/project/
 ├── mypaper/                   # 主 FPGA 工程（Vivado / Vitis 2025.2）
 │   ├── rtl/                   # 自研 Verilog 核心（matmul_serial*, gemm_tiled_*, gemm_axi*_wrapper, sfu_*）
 │   ├── sim/                   # SystemVerilog 测试台与行为存储/DDR 模型
-│   ├── sw/                    # Vitis ARM 裸机驱动与 12 层推理调度器（vit_deit_runtime.*, vit_model_layout.h, vit_soc_test.c）
+│   ├── sw/                    # Cortex-A9 裸机驱动与 12 层推理调度器（vit_deit_runtime.*, vit_model_layout.h, vit_soc_test.c）
 │   ├── hls/                   # HG-PIPE 矩阵乘算子对照适配入口
 │   ├── constraints/           # OOC 约束文件
 │   ├── *.tcl                  # 独立可复现的仿真、统一综合、布局布线及 SoC 构建脚本
@@ -77,6 +79,8 @@ big/project/
 
 ## 四、快速复现命令
 
+在仓库根目录执行 `python mypaper/sw/build_arm_runtime.py` 可编译 B7 的 Cortex-A9 ELF。实板需要连接 AX7Z035B，并准备 B6 的 175 MHz 构建、NPZ 权重和测试图。详见[板测、校准与回归命令](mypaper/PHASE_B7_ARM_E2E_AND_CALIB.md#复现)。
+
 - **Python 单元测试与真实权重/SFU 向量导出**：
   ```powershell
   cd vit_z7035
@@ -101,4 +105,4 @@ big/project/
 ## 五、证据边界声明
 
 - 目标板卡已依据 ALINX AX7Z035B 官方手册第 6 页确认为 **`xc7z035ffg676-2`**（保留原装散热风扇未拆），阶段 B4（`vit_soc_v3 @ 150 MHz, P=64`）与阶段 B5（`vit_soc_v4 @ 150 MHz, P=128` 全突发）均已完成比特流生成、真实 1 GB `MT41J256M16` DDR3 上板实测与 **15/15 算子 0-LSB 硅片校验**（`xsdb` JTAG 直驱 `HP0/HP1` 纯 PL+DDR3 硬件执行时间与 PS-XADC 温度/供电轨遥测）；早期 M1–M4 与方向 A 历史阶段报告保留为 `xc7z035fbg676-2` 归档数据，而 `vit_soc_p64` / `vit_soc_v2` 维持仿真与布局布线归档口径。
-- 软件部分已完成官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换、PyTorch↔NumPy FP32 等价校验、**完整 ImageNet-1k 50,000 张验证集多模式 Top-1/Top-5 实测**（结果存档于 `vit_z7035/imagenet_eval_50k.json`，`p2twin_int8_hw_sfu` 达 `72.08% / 91.07%`）与 12 层裸机 C 运行时静态检查；当前仍待补充 **Vitis ARM Cortex-A9 裸机 `.elf` 端到端调度开销** 及 **外置 DC 12V 功率计整板功耗实测**（当前功耗引用 Vivado 无向量估算 `vit_soc_v3: 2.118 W` / `vit_soc_v4: 2.441 W`）。
+- 软件部分已完成官方 `timm/deit_tiny_patch16_224.fb_in1k` 真实权重转换、PyTorch↔NumPy FP32 等价校验、**完整 ImageNet-1k 50,000 张验证集多模式 Top-1/Top-5 实测**（结果存档于 `vit_z7035/imagenet_eval_50k.json`，`p2twin_int8_hw_sfu` 达 `72.08% / 91.07%`）。B7 实板采用动态对称 INT8 和层共享 FC1 权重尺度，未部署 P2 双区间推理，尚未测量 **外置 DC 12V 功率计整板功耗**（当前功耗引用 Vivado 无向量估算 `vit_soc_v3: 2.118 W` / `vit_soc_v4: 2.441 W`）。

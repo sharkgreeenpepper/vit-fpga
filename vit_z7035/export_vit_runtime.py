@@ -24,7 +24,7 @@ def align_up(v: int, a: int = ALIGN_BYTES) -> int:
     return ((v + a - 1) // a) * a
 
 
-def pack_deit_tiny_runtime(weights: Dict[str, np.ndarray], bin_path: str, header_path: str) -> Dict[str, int]:
+def pack_deit_tiny_runtime(weights: Dict[str, np.ndarray], bin_path: str, header_path: str, *, shared_fc1: bool = False) -> Dict[str, int]:
     buf = bytearray()
     offsets: Dict[str, int] = {}
 
@@ -62,7 +62,12 @@ def pack_deit_tiny_runtime(weights: Dict[str, np.ndarray], bin_path: str, header
         append_arr(f"B{l}_LN2_G", float_to_q78(weights[p + "n2_g"]).astype(np.int16))
         append_arr(f"B{l}_LN2_B", float_to_q78(weights[p + "n2_b"]).astype(np.int16))
         for tag, wk, bk in layer_specs:
-            wq, ws = quant_sym_int8(weights[p + wk], axis=0)
+            if shared_fc1 and tag == "FC1":
+                # v5 Mode 1 每次调度只接受一组乘数与移位。
+                wq, scale = quant_sym_int8(weights[p + wk])
+                ws = np.full(768, scale, dtype=np.float32)
+            else:
+                wq, ws = quant_sym_int8(weights[p + wk], axis=0)
             append_arr(f"B{l}_{tag}_W_Q", wq.astype(np.int8))
             append_arr(f"B{l}_{tag}_W_SCALE", ws.ravel().astype(np.float32))
             append_arr(f"B{l}_{tag}_B", weights[p + bk].astype(np.float32))
@@ -142,10 +147,11 @@ def main():
     ap.add_argument("--weights", type=str, default=None, help="Optional .npz DeiT-Tiny weights")
     ap.add_argument("--out-bin", type=str, default="../mypaper/build/deit_tiny_weights.bin")
     ap.add_argument("--out-header", type=str, default="../mypaper/sw/vit_model_layout.h")
+    ap.add_argument("--shared-fc1", action="store_true", help="v5 Mode 1 使用 FC1 层共享权重尺度")
     args = ap.parse_args()
 
     weights = dict(np.load(args.weights)) if args.weights else init_deit_tiny_weights(2026)
-    info = pack_deit_tiny_runtime(weights, args.out_bin, args.out_header)
+    info = pack_deit_tiny_runtime(weights, args.out_bin, args.out_header, shared_fc1=args.shared_fc1)
     print(f"Packed DeiT-Tiny runtime weights: {info['total_bytes']:,} bytes ({info['total_bytes']/1e6:.2f} MB), {info['num_offsets']} aligned tensors")
     print(f"Header written to {args.out_header}")
 
