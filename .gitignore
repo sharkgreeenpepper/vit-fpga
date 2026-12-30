@@ -20,6 +20,8 @@
 *.log
 *.xsa
 *.bit
+*.elf
+/dfx_runtime.txt
 *.str
 *.pb
 *.wdb

@@ -1,6 +1,6 @@
 /*
  * Full 12-Layer DeiT-Tiny (224x224, patch=16, batch=1) Bare-Metal Inference Engine
- * Orchestrating PL GEMM (P=64 @ HP0) + PL SFU (GELU/Softmax/LayerNorm @ HP1).
+ * Orchestrating PL GEMM (P=128 @ HP0/HP2) + PL SFU (GELU/Softmax/LayerNorm @ HP1).
  * Note: Define -DVIT_SYNTAX_CHECK when syntax-checking with host gcc without Vitis BSP.
  */
 #include "vit_deit_runtime.h"
@@ -8,23 +8,31 @@
 
 #include <math.h>
 #include <stddef.h>
-#include <stdio.h>
 #include <string.h>
 
 #ifdef VIT_SYNTAX_CHECK
 static volatile uint32_t g_dummy_reg = 0;
 static inline void Xil_Out32(uintptr_t addr, uint32_t val) { (void)addr; g_dummy_reg = val; }
 static inline uint32_t Xil_In32(uintptr_t addr) { (void)addr; return 0x2U; }
-static inline void Xil_DCacheFlushRange(uintptr_t addr, uint32_t len) { (void)addr; (void)len; }
-static inline void Xil_DCacheInvalidateRange(uintptr_t addr, uint32_t len) { (void)addr; (void)len; }
+static inline void cache_range(uintptr_t p, uint32_t n, int clean) { (void)p; (void)n; (void)clean; }
+static inline uint64_t ticks(void) { return 0; }
 #else
-#include "xil_io.h"
-#include "xil_cache.h"
+#include "arm_hal.h"
 #endif
+
+static int wait_done(uintptr_t base, uint64_t start)
+{
+    for (;;) {
+        uint32_t status = Xil_In32(base + 4);
+        if (status & 4U) return -1;
+        if ((status & 3U) == 2U) return 0;
+        if (ticks() - start > 666666666ULL) return -1;
+    }
+}
 
 static inline int8_t clamp_i8(float v)
 {
-    int32_t iv = (int32_t)lroundf(v);
+    int32_t iv = (int32_t)(v + (v < 0 ? -0.5f : 0.5f));
     if (iv > 127) iv = 127;
     if (iv < -127) iv = -127;
     return (int8_t)iv;
@@ -32,7 +40,7 @@ static inline int8_t clamp_i8(float v)
 
 static inline int16_t float_to_q78(float v)
 {
-    int32_t q = (int32_t)lroundf(v * 256.0f);
+    int32_t q = (int32_t)(v * 256.0f + (v < 0 ? -0.5f : 0.5f));
     if (q > 32767) q = 32767;
     if (q < -32768) q = -32768;
     return (int16_t)q;
@@ -53,19 +61,33 @@ static float quantize_sym_i8(const float *src, int8_t *dst, uint32_t n)
     return scale;
 }
 
-static int hw_gemm_dispatch(const int8_t *a_ddr, const int8_t *b_ddr, int32_t *c_ddr,
+static int hw_gemm_dispatch(const int8_t *a_ddr, const int8_t *b_ddr, void *c_ddr,
                             uint16_t M, uint16_t K, uint16_t N,
                             uint8_t tm, uint8_t tk, uint8_t tn,
-                            int flush_b, vit_infer_stats_t *st)
+                            int flush_b, unsigned mode, float scale, vit_infer_stats_t *st)
 {
     uint32_t a_bytes = (uint32_t)M * (uint32_t)K;
     uint32_t b_bytes = (uint32_t)K * (uint32_t)N;
-    uint32_t c_bytes = (uint32_t)M * (uint32_t)N * sizeof(int32_t);
+    uint32_t c_bytes = (uint32_t)M * (uint32_t)N * (mode ? 2U : 4U);
     uint8_t eff_tm = (M < tm) ? (uint8_t)M : tm;
 
-    Xil_DCacheFlushRange((uintptr_t)a_ddr, a_bytes);
-    if (flush_b) Xil_DCacheFlushRange((uintptr_t)b_ddr, b_bytes);
-    Xil_DCacheInvalidateRange((uintptr_t)c_ddr, c_bytes);
+    uint64_t t = ticks();
+    cache_range((uintptr_t)a_ddr, a_bytes, 1);
+    if (flush_b) cache_range((uintptr_t)b_ddr, b_bytes, 1);
+    cache_range((uintptr_t)c_ddr, c_bytes, 0);
+    st->t_cache_maint += ticks() - t;
+    uint32_t mult = 0, shift = 30;
+    if (mode) {
+        float factor = scale * 256.0f;
+        if (!(factor > 0 && factor < 65536)) return -1;
+        while (factor >= 1.0f) { factor *= 0.5f; --shift; }
+        mult = (uint32_t)(factor * (1U << 30) + 0.5f);
+        if (!mult) return -1;
+    }
+    t = ticks();
+    Xil_Out32(GEMM_BASE_ADDR + REG_FUSE_MODE, mode);
+    Xil_Out32(GEMM_BASE_ADDR + REG_RQ_MULT, mult);
+    Xil_Out32(GEMM_BASE_ADDR + REG_RQ_SHIFT, shift);
 
     Xil_Out32(GEMM_BASE_ADDR + REG_GEMM_DIM_M, M);
     Xil_Out32(GEMM_BASE_ADDR + REG_GEMM_DIM_K, K);
@@ -76,14 +98,16 @@ static int hw_gemm_dispatch(const int8_t *a_ddr, const int8_t *b_ddr, int32_t *c
     Xil_Out32(GEMM_BASE_ADDR + REG_GEMM_C_BASE, (uint32_t)(uintptr_t)c_ddr);
     Xil_Out32(GEMM_BASE_ADDR + REG_GEMM_CTRL, 0x1U);
 
-    uint32_t status = 0;
-    do {
-        status = Xil_In32(GEMM_BASE_ADDR + REG_GEMM_STATUS);
-    } while ((status & 0x2U) == 0U);
+    if (wait_done(GEMM_BASE_ADDR, t)) return -1;
+    st->t_pl_gemm += ticks() - t;
+#ifndef VIT_SYNTAX_CHECK
+    if (mode && Xil_In32(GEMM_BASE_ADDR + REG_FUSE_ELEMS) != (uint32_t)M*N) return -1;
+#endif
+    t = ticks();
+    cache_range((uintptr_t)c_ddr, c_bytes, 0);
+    st->t_cache_maint += ticks() - t;
 
-    Xil_DCacheInvalidateRange((uintptr_t)c_ddr, c_bytes);
-
-    if (st) {
+    {
         uint64_t lo = Xil_In32(GEMM_BASE_ADDR + REG_GEMM_CYCLES_LO);
         uint64_t hi = Xil_In32(GEMM_BASE_ADDR + REG_GEMM_CYCLES_HI);
         st->gemm_cycles_total += (hi << 32) | lo;
@@ -91,7 +115,7 @@ static int hw_gemm_dispatch(const int8_t *a_ddr, const int8_t *b_ddr, int32_t *c
                                + Xil_In32(GEMM_BASE_ADDR + REG_GEMM_BYTES_B);
         st->gemm_calls++;
     }
-    return (status & 0x4U) ? -1 : 0;
+    return 0;
 }
 
 static int hw_sfu_dispatch(uint32_t mode, const int16_t *in_ddr, uint16_t *out_ddr,
@@ -99,8 +123,11 @@ static int hw_sfu_dispatch(uint32_t mode, const int16_t *in_ddr, uint16_t *out_d
                            uint16_t vec_len, uint16_t num_rows, vit_infer_stats_t *st)
 {
     uint32_t total_bytes = (uint32_t)vec_len * (uint32_t)num_rows * sizeof(uint16_t);
-    Xil_DCacheFlushRange((uintptr_t)in_ddr, total_bytes);
-    Xil_DCacheInvalidateRange((uintptr_t)out_ddr, total_bytes);
+    uint64_t t = ticks();
+    cache_range((uintptr_t)in_ddr, total_bytes, 1);
+    cache_range((uintptr_t)out_ddr, total_bytes, 0);
+    st->t_cache_maint += ticks() - t;
+    t = ticks();
 
     Xil_Out32(SFU_BASE_ADDR + REG_SFU_MODE, mode);
     Xil_Out32(SFU_BASE_ADDR + REG_SFU_VEC_LEN, vec_len);
@@ -111,21 +138,24 @@ static int hw_sfu_dispatch(uint32_t mode, const int16_t *in_ddr, uint16_t *out_d
     Xil_Out32(SFU_BASE_ADDR + REG_SFU_BETA, beta_ddr ? (uint32_t)(uintptr_t)beta_ddr : 0U);
     Xil_Out32(SFU_BASE_ADDR + REG_SFU_CTRL, 0x1U);
 
-    uint32_t status = 0;
-    do {
-        status = Xil_In32(SFU_BASE_ADDR + REG_SFU_STATUS);
-    } while ((status & 0x2U) == 0U);
+    if (wait_done(SFU_BASE_ADDR, t)) return -1;
+    st->t_pl_sfu += ticks() - t;
+    t = ticks();
+    cache_range((uintptr_t)out_ddr, total_bytes, 0);
+    st->t_cache_maint += ticks() - t;
 
-    Xil_DCacheInvalidateRange((uintptr_t)out_ddr, total_bytes);
-
-    if (st) {
+    {
         uint64_t lo = Xil_In32(SFU_BASE_ADDR + REG_SFU_CYC_LO);
         uint64_t hi = Xil_In32(SFU_BASE_ADDR + REG_SFU_CYC_HI);
         st->sfu_cycles_total += (hi << 32) | lo;
-        st->sfu_elems_total  += Xil_In32(SFU_BASE_ADDR + REG_SFU_ELEMS);
+        uint32_t elems = Xil_In32(SFU_BASE_ADDR + REG_SFU_ELEMS);
+#ifndef VIT_SYNTAX_CHECK
+        if (elems != (uint32_t)vec_len * num_rows) return -1;
+#endif
+        st->sfu_elems_total += elems;
         st->sfu_calls++;
     }
-    return (status & 0x4U) ? -1 : 0;
+    return 0;
 }
 
 static int run_linear_gemm(vit_runtime_ctx_t *ctx, const float *in_fp,
@@ -140,7 +170,7 @@ static int run_linear_gemm(vit_runtime_ctx_t *ctx, const float *in_fp,
 
     float sa = quantize_sym_i8(in_fp, qa, (uint32_t)M * (uint32_t)K);
     if (hw_gemm_dispatch(qa, wq, ctx->scratch_c, M, K, N,
-                         ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 0, st) != 0) {
+                         ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 0, 0, 0, st) != 0) {
         return -1;
     }
 
@@ -171,14 +201,49 @@ static int run_hw_layernorm(vit_runtime_ctx_t *ctx, const float *in_fp,
     return 0;
 }
 
+/* Mode 1 无 bias 寄存器。增加一个 K tile，通过 31 个 127 和一个 1
+ * 精确编码整数偏置。不能表示或不共享尺度时拒绝运行，避免静默截断。 */
+static int fused_fc1(vit_runtime_ctx_t *ctx, const vit_block_offsets_t *blk, vit_infer_stats_t *st)
+{
+    int8_t *a = (int8_t *)ctx->scratch_a;
+    int8_t *b = (int8_t *)ctx->scratch_b;
+    const float *ws = (const float *)(ctx->weights_ddr + blk->fc1_w_scale);
+    const float *bias = (const float *)(ctx->weights_ddr + blk->fc1_b);
+    float scale = quantize_sym_i8(ctx->attn_buf, a, 197 * 192) * ws[0];
+    if (!(scale > 0)) return -1;
+    for (int r = 196; r >= 0; --r) {
+        memmove(a + r*224, a + r*192, 192);
+        memset(a + r*224 + 192, 127, 31);
+        a[r*224 + 223] = 1;
+    }
+    memcpy(b, ctx->weights_ddr + blk->fc1_w_q, 192 * 768);
+    for (int c = 0; c < 768; ++c) {
+        if (ws[c] != ws[0]) return -1;
+        float f = bias[c] / scale;
+        if (!(fabsf(f) < 500000)) return -1;
+        int q = (int)(f + (f < 0 ? -0.5f : 0.5f));
+        b[223*768+c] = q % 127;
+        q /= 127;
+        for (int j = 192; j < 223; ++j) {
+            int digit = q > 127 ? 127 : q < -127 ? -127 : q;
+            b[j*768+c] = digit;
+            q -= digit;
+        }
+        if (q) return -1;
+    }
+    return hw_gemm_dispatch(a, b, ctx->sfu_out, 197, 224, 768,
+                            ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, 1, scale, st);
+}
+
 int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768,
                         vit_infer_stats_t *stats)
 {
     if (!ctx || !img_patches_196x768) return -1;
-    if (stats) memset(stats, 0, sizeof(*stats));
-
-    /* Precondition: flush static weight DDR image once before inference */
-    Xil_DCacheFlushRange((uintptr_t)ctx->weights_ddr, VIT_WEIGHTS_TOTAL_BYTES);
+    vit_infer_stats_t local;
+    if (!stats) stats = &local;
+    memset(stats, 0, sizeof(*stats));
+    /* 权重和图像在启动前由 DAP 写入 DDR，推理期间只读。 */
+    uint64_t start = ticks();
 
     /* 1. Patch Embedding: (196 x 768) * (768 x 192) -> x_buf[1..196] */
     if (run_linear_gemm(ctx, img_patches_196x768,
@@ -222,18 +287,16 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
                 }
             }
             float sk = quantize_sym_i8(head_tmp, (int8_t *)ctx->scratch_b, 64U * 197U);
-            if (hw_gemm_dispatch((int8_t *)ctx->scratch_a, (int8_t *)ctx->scratch_b, ctx->scratch_c,
-                                 197, 64, 197, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, stats) != 0) {
-                return -5;
-            }
-            float scale_qk = sq * sk * (1.0f / 8.0f); /* 1 / sqrt(64) */
-            for (uint32_t i = 0; i < 197U * 197U; ++i) {
-                ctx->sfu_in[i] = float_to_q78((float)ctx->scratch_c[i] * scale_qk);
-            }
-
-            /* Hardware Softmax (197 x 197) -> UQ0.15 */
-            if (hw_sfu_dispatch(SFU_MODE_SOFTMAX, ctx->sfu_in, ctx->sfu_out, NULL, NULL, 197, 197, stats) != 0) {
-                return -6;
+            float scale_qk = sq * sk * (1.0f / 8.0f);
+            void *scores = ctx->fused ? (void *)ctx->sfu_out : (void *)ctx->scratch_c;
+            if (hw_gemm_dispatch((int8_t *)ctx->scratch_a, (int8_t *)ctx->scratch_b, scores,
+                                 197, 64, 197, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn,
+                                 1, ctx->fused ? 2 : 0, scale_qk, stats)) return -5;
+            if (!ctx->fused) {
+                for (uint32_t i = 0; i < 197U * 197U; ++i)
+                    ctx->sfu_in[i] = float_to_q78((float)ctx->scratch_c[i] * scale_qk);
+                if (hw_sfu_dispatch(SFU_MODE_SOFTMAX, ctx->sfu_in, ctx->sfu_out,
+                                    NULL, NULL, 197, 197, stats)) return -6;
             }
             for (uint32_t i = 0; i < 197U * 197U; ++i) {
                 ctx->mlp_buf[i] = (float)ctx->sfu_out[i] / 32768.0f;
@@ -251,7 +314,7 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
             }
             float sv = quantize_sym_i8(head_tmp, (int8_t *)ctx->scratch_b, 197U * 64U);
             if (hw_gemm_dispatch((int8_t *)ctx->scratch_a, (int8_t *)ctx->scratch_b, ctx->scratch_c,
-                                 197, 197, 64, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, stats) != 0) {
+                                 197, 197, 64, ctx->tile_tm, ctx->tile_tk, ctx->tile_tn, 1, 0, 0, stats) != 0) {
                 return -7;
             }
             float scale_av = sp * sv;
@@ -268,11 +331,15 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
 
         /* LN2 -> FC1 -> Hardware GELU -> FC2 + Residual */
         if (run_hw_layernorm(ctx, ctx->x_buf, blk->ln2_g, blk->ln2_b, 197, 192, ctx->attn_buf, stats) != 0) return -9;
-        if (run_linear_gemm(ctx, ctx->attn_buf, blk->fc1_w_q, blk->fc1_w_scale, blk->fc1_b,
-                            197, 192, 768, ctx->mlp_buf, 0, stats) != 0) return -10;
+        if (ctx->fused) {
+            if (fused_fc1(ctx, blk, stats)) return -10;
+        } else {
+            if (run_linear_gemm(ctx, ctx->attn_buf, blk->fc1_w_q, blk->fc1_w_scale, blk->fc1_b,
+                                197, 192, 768, ctx->mlp_buf, 0, stats) != 0) return -10;
 
-        for (uint32_t i = 0; i < 197U * 768U; ++i) ctx->sfu_in[i] = float_to_q78(ctx->mlp_buf[i]);
-        if (hw_sfu_dispatch(SFU_MODE_GELU, ctx->sfu_in, ctx->sfu_out, NULL, NULL, 768, 197, stats) != 0) return -11;
+            for (uint32_t i = 0; i < 197U * 768U; ++i) ctx->sfu_in[i] = float_to_q78(ctx->mlp_buf[i]);
+            if (hw_sfu_dispatch(SFU_MODE_GELU, ctx->sfu_in, ctx->sfu_out, NULL, NULL, 768, 197, stats) != 0) return -11;
+        }
         for (uint32_t i = 0; i < 197U * 768U; ++i) ctx->mlp_buf[i] = (float)((int16_t)ctx->sfu_out[i]) / 256.0f;
 
         if (run_linear_gemm(ctx, ctx->mlp_buf, blk->fc2_w_q, blk->fc2_w_scale, blk->fc2_b,
@@ -288,7 +355,7 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
         return -14;
     }
 
-    if (stats) {
+    {
         int32_t best_idx = 0;
         float best_val = ctx->logits[0];
         for (int32_t i = 1; i < 1000; ++i) {
@@ -297,5 +364,8 @@ int vit_deit_tiny_infer(vit_runtime_ctx_t *ctx, const float *img_patches_196x768
         stats->pred_class = best_idx;
         stats->pred_score = best_val;
     }
+    stats->t_e2e = ticks() - start;
+    stats->t_arm_post_quant = stats->t_e2e - stats->t_cache_maint
+                            - stats->t_pl_gemm - stats->t_pl_sfu;
     return 0;
 }
