@@ -9,6 +9,10 @@
 module tb_gemm_sfu_burst_v2;
  localparam integer RD_LAT = 26;
  localparam integer WR_LAT = 12;
+ localparam [31:0] A_BASE = 32'h0000_0003;
+ localparam [31:0] B_BASE = 32'h0002_0005;
+ // Intentionally non-64B aligned C_BASE (+4 bytes) to stress partial leading/trailing write bursts
+ localparam [31:0] C_BASE = 32'h0006_0004;
 
  reg clk = 0; always #3.333 clk = ~clk; // 150 MHz
  reg rstn = 0;
@@ -70,10 +74,6 @@ module tb_gemm_sfu_burst_v2;
  localparam integer MEM_SZ = 2 * 1024 * 1024;
  reg [7:0]  ddr [0:MEM_SZ-1];
  reg [15:0] gold16 [0:197*197-1];
- localparam [31:0] A_BASE = 32'h0000_0003;
- localparam [31:0] B_BASE = 32'h0002_0005;
- // Intentionally non-64B aligned C_BASE (+4 bytes) to stress partial leading/trailing write bursts
- localparam [31:0] C_BASE = 32'h0006_0004;
 
  integer ar_cnt = 0, aw_cnt = 0, wr_bytes = 0, rd_bytes = 0, max_ar_os = 0;
  reg     e2e_run = 1'b0;

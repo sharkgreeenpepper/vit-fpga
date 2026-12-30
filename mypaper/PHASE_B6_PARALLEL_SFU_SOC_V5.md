@@ -59,7 +59,7 @@ service 与 blocked 互斥，overlap 是 service 的子集。GEMM busy 含加载
 
 197×64×197 的 Mode 2 向 C 写回 77,618 B，发出 1,213 个 AW。另有三个连续 1×1×1 任务，INT32 和两次 GELU 的 wall 分别为 73、81、81 拍。回归中修复了半行指数和溢出风险、短行打包后 DONE 提前可见、跨任务完成标志残留三个问题。表中只列修复后的数据。
 
-Python 在 `vit_z7035/` 下执行 `python -m unittest discover -s tests -v`，29 项通过。[B6 测试](../vit_z7035/tests/test_b6.py) 覆盖在线递推、阶段计数约束、XSDB 脚本、混用不同版本 XSA、非整字输出的长度与逐轮比对。这些单测不使用实物板。
+Python 在 `vit_z7035/` 下执行 `python -m unittest discover -s tests -v`，31 项通过。[B6 测试](../vit_z7035/tests/test_b6.py) 覆盖在线递推、阶段计数约束、XSDB 脚本、混用不同版本 XSA（含 `fabric_mhz.txt` 与 HWH 端口时钟核对）、运行日志完整性与 AFI 读队列校验、双目录回放隔离、非整字输出的长度与逐轮比对。这些单测不使用实物板。
 
 ## Vivado 2025.2 全系统实现
 

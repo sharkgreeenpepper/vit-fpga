@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 
 import numpy as np
@@ -16,10 +17,43 @@ from sfu_fixed import sfu_gelu_q78, sfu_layernorm_q78, sfu_softmax_q78_to_uq015
 
 BUILD = Path(__file__).resolve().parent / "build" / "vit_soc_v5"
 STAGES = {"service": 0x50, "blocked": 0x54, "overlap": 0x58, "wall": 0x5C}
+AFI_ADDRS = ("0xF800800C", "0xF800900C", "0xF800A00C")
+
+
+def read_xsa_clock_mhz(zf, instances=("gemm_0", "sfu_0")):
+    """从 XSA 的 .hwh 读取并核对算子时钟频率（MHz）。"""
+    hwh_files = [name for name in zf.namelist() if name.endswith(".hwh")]
+    if len(hwh_files) != 1:
+        raise RuntimeError(f"XSA 中应包含恰好 1 个 .hwh 文件，实际为 {hwh_files}")
+    root = ET.fromstring(zf.read(hwh_files[0]))
+    freqs = {}
+    for mod in root.findall(".//MODULE"):
+        inst = mod.attrib.get("INSTANCE", "")
+        if inst in instances:
+            for port in mod.findall(".//PORT"):
+                if port.attrib.get("NAME") == "aclk":
+                    raw = port.attrib.get("CLKFREQUENCY")
+                    if raw is None:
+                        raise RuntimeError(f"HWH 中 {inst}.aclk 缺少 CLKFREQUENCY")
+                    try:
+                        hz = int(raw)
+                    except ValueError as exc:
+                        raise RuntimeError(f"HWH 中 {inst}.aclk CLKFREQUENCY 非整数: {raw}") from exc
+                    freqs[inst] = hz
+    missing = [inst for inst in instances if inst not in freqs]
+    if missing:
+        raise RuntimeError(f"HWH 中缺少算子时钟端口: {missing}")
+    unique_hz = set(freqs.values())
+    if len(unique_hz) != 1:
+        raise RuntimeError(f"HWH 中算子时钟频率不一致: {freqs}")
+    hz = unique_hz.pop()
+    if hz <= 0 or hz % 1_000_000 != 0:
+        raise RuntimeError(f"HWH 算子时钟频率非法: {hz} Hz")
+    return hz // 1_000_000
 
 
 def identify_build(directory):
-    """防止板测混入其他构建的比特流或板级初始化文件。"""
+    """防止板测混入其他构建的比特流、板级初始化文件或频率记录。"""
     bit = (directory / "vit_soc_v5.bit").read_bytes()
     init = (directory / "ps7_init.tcl").read_bytes()
     mhz = int((directory / "fabric_mhz.txt").read_text().strip())
@@ -30,6 +64,9 @@ def identify_build(directory):
             files = [name for name in zf.namelist() if name.endswith(suffix)]
             if len(files) != 1 or zf.read(files[0]) != data:
                 raise RuntimeError(f"XSA 和本地 {suffix} 不一致")
+        xsa_mhz = read_xsa_clock_mhz(zf)
+        if xsa_mhz != mhz:
+            raise RuntimeError(f"fabric_mhz.txt ({mhz} MHz) 与 XSA HWH 时钟 ({xsa_mhz} MHz) 不一致")
     return mhz, hashlib.sha256(bit).hexdigest()
 
 
@@ -110,7 +147,44 @@ def check_snapshots(job):
             raise RuntimeError(f"{job['tag']} 第 {rep} 轮 0-LSB 比对失败")
 
 
+def validate_session_log(out):
+    """检查运行日志是否完整结束，且 HP0/1/2 三个读队列各记录一次并均为零。"""
+    lines = [line.strip() for line in out.splitlines()]
+    if "B6_FINISHED" not in lines:
+        raise RuntimeError("日志缺少完整的 B6_FINISHED 结束标志")
+    afi_rows = v3.parse_kv_lines(out, prefix="B6_AFI ")
+    expected = {addr.upper() for addr in AFI_ADDRS}
+    seen = [row.get("addr", "").upper() for row in afi_rows]
+    if len(afi_rows) != len(AFI_ADDRS) or set(seen) != expected:
+        raise RuntimeError(f"B6_AFI 记录缺失或重复: got={seen} exp={sorted(expected)}")
+    for row in afi_rows:
+        try:
+            level = int(row["level"])
+        except (KeyError, ValueError) as exc:
+            raise RuntimeError(f"B6_AFI 队列深度缺失或损坏: {row}") from exc
+        if level != 0:
+            raise RuntimeError(f"B6_AFI 队列非空: {row}")
+
+
+def resolve_run_paths(full, replay_log, build_dir=BUILD):
+    """确定输入快照目录和输出 JSON 路径；回放时严格绑定日志所在归档目录。"""
+    stem = "board_bench" if full else "board_smoke"
+    if replay_log is not None:
+        archive_dir = Path(replay_log).resolve().parent
+        data_dir = archive_dir / (stem + "_data")
+        if not data_dir.is_dir():
+            raise FileNotFoundError(f"回放缺少快照目录: {data_dir}")
+        out_json = archive_dir / (stem + "_replay_results.json")
+        return archive_dir, data_dir, out_json, stem
+    base = Path(build_dir)
+    data_dir = base / (stem + "_data")
+    data_dir.mkdir(parents=True, exist_ok=True)
+    out_json = base / (stem + "_results.json")
+    return base, data_dir, out_json, stem
+
+
 def evaluate(out, gemm, sfu, mhz, seconds, full):
+    validate_session_log(out)
     rows = v3.parse_kv_lines(out)
     gr = [r for r in rows if r["type"] == "gemm"]
     sr = [r for r in rows if r["type"] == "sfu"]
@@ -234,20 +308,17 @@ def main():
         parser.error("重复次数必须为正")
     if args.replay_log:
         out = args.replay_log.read_text(encoding="utf8")
+        validate_session_log(out)
         meta, = v3.parse_kv_lines(out, prefix="B6_BUILD ")
         mhz, digest = int(meta["mhz"]), meta["sha256"]
         if mhz not in (150, 175):
             raise RuntimeError("日志中的频率错误")
     else:
         mhz, digest = identify_build(BUILD)
-    stem = "board_bench" if args.all else "board_smoke"
-    data = BUILD / (stem + "_data")
-    data.mkdir(exist_ok=True)
+    _, data, out_json, stem = resolve_run_paths(args.all, args.replay_log, build_dir=BUILD)
     jobs, sfus, calls = build_jobs(args.all, args.repeats, data, bool(args.replay_log))
     elapsed = 0
-    if args.replay_log:
-        stem += "_replay"
-    else:
+    if not args.replay_log:
         init = BUILD / "ps7_init.tcl"
         if not init.is_file():
             raise FileNotFoundError(init)
@@ -270,12 +341,13 @@ def main():
         elapsed = time.monotonic() - started
         out = proc.stdout + "\n" + proc.stderr
         (BUILD / (stem + ".log")).write_text(out, encoding="utf8")
-        if proc.returncode or "B6_FINISHED" not in proc.stdout.splitlines():
+        if proc.returncode:
             raise RuntimeError(out[-2000:])
+        validate_session_log(out)
     result = evaluate(out, jobs, sfus, mhz, elapsed, args.all)
     result["bit_sha256"] = digest
     result["replay"] = bool(args.replay_log)
-    (BUILD / (stem + "_results.json")).write_text(json.dumps(result, indent=2), encoding="utf8")
+    out_json.write_text(json.dumps(result, indent=2), encoding="utf8")
 
 
 if __name__ == "__main__":

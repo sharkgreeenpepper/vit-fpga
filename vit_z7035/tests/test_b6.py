@@ -1,4 +1,5 @@
 """B6 的独立参考、计数器校验和板测回读。"""
+import json
 from pathlib import Path
 import sys
 import tempfile
@@ -13,6 +14,40 @@ from sfu_fixed import sfu_softmax_row_q78_to_uq015
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "mypaper"))
 import board_bench_vit_soc_v5 as bench
+
+
+def _make_hwh(gemm_hz=175_000_000, sfu_hz=175_000_000):
+    return (
+        "<EDKSYSTEM><MODULES>"
+        f'<MODULE INSTANCE="gemm_0"><PORTS><PORT NAME="aclk" CLKFREQUENCY="{gemm_hz}"/></PORTS></MODULE>'
+        f'<MODULE INSTANCE="sfu_0"><PORTS><PORT NAME="aclk" CLKFREQUENCY="{sfu_hz}"/></PORTS></MODULE>'
+        "</MODULES></EDKSYSTEM>"
+    )
+
+
+def _make_smoke_log(finished=True, afi_levels=(0, 0, 0), drop_afi=None, dup_afi=False):
+    lines = [
+        f"B6_AFI addr={addr} level={lvl}"
+        for addr, lvl in zip(bench.AFI_ADDRS, afi_levels)
+        if addr != drop_afi
+    ]
+    if dup_afi:
+        lines.append(f"B6_AFI addr={bench.AFI_ADDRS[0]} level=0")
+    lines += [
+        "B6_BUILD mhz=175 sha256=deadbeef",
+        "RES type=ddr addr=0x2000000 exp=2807697972 got=2807697972",
+        "RES type=ddr addr=0x4000000 exp=2707034676 got=2707034676",
+        "RES type=ddr addr=0x10000000 exp=3042578996 got=3042578996",
+        "RES type=illegal tag=mode1_k0 st=6",
+        "RES type=illegal tag=mode2_n257 st=6",
+        "RES type=xadc tag=idle raw_temp=39000 raw_vccint=21800 raw_vccaux=39200 raw_vccbram=21800",
+        "RES type=gemm tag=smoke_17x33x131 rep=0 fmode=0 m=17 k=33 n=131 st=2 polls=10 "
+        "clo=5098 chi=0 load=1791 comp=3000 ovl=500 ba=561 bb=4323 fe=0 service=0 blocked=0 overlap=0 wall=5132",
+        "RES type=xadc tag=load raw_temp=39100 raw_vccint=21810 raw_vccaux=39200 raw_vccbram=21800",
+    ]
+    if finished:
+        lines.append("B6_FINISHED")
+    return "\n".join(lines) + "\n"
 
 
 class B6Tests(unittest.TestCase):
@@ -80,10 +115,90 @@ class B6Tests(unittest.TestCase):
             with zipfile.ZipFile(root / "vit_soc_v5.xsa", "w") as zf:
                 zf.writestr("wrapper.bit", b"test")
                 zf.writestr("ps7_init.tcl", b"init")
+                zf.writestr("vit_soc_v5.hwh", _make_hwh(175_000_000, 175_000_000))
             self.assertEqual(bench.identify_build(root)[0], 175)
+            # Only fabric_mhz.txt mismatches XSA HWH clock
+            (root / "fabric_mhz.txt").write_text("150")
+            with self.assertRaises(RuntimeError):
+                bench.identify_build(root)
+            (root / "fabric_mhz.txt").write_text("175")
+            # Port clock disagreement inside HWH
+            with zipfile.ZipFile(root / "vit_soc_v5.xsa", "w") as zf:
+                zf.writestr("wrapper.bit", b"test")
+                zf.writestr("ps7_init.tcl", b"init")
+                zf.writestr("vit_soc_v5.hwh", _make_hwh(175_000_000, 150_000_000))
+            with self.assertRaises(RuntimeError):
+                bench.identify_build(root)
+            # Bitstream mismatch
+            with zipfile.ZipFile(root / "vit_soc_v5.xsa", "w") as zf:
+                zf.writestr("wrapper.bit", b"test")
+                zf.writestr("ps7_init.tcl", b"init")
+                zf.writestr("vit_soc_v5.hwh", _make_hwh(175_000_000, 175_000_000))
             (root / "vit_soc_v5.bit").write_bytes(b"different")
             with self.assertRaises(RuntimeError):
                 bench.identify_build(root)
+
+    def test_session_log_validation(self):
+        bench.validate_session_log(_make_smoke_log())
+        for label, bad_log in [
+            ("missing_finished", _make_smoke_log(finished=False)),
+            ("missing_afi", _make_smoke_log(drop_afi=bench.AFI_ADDRS[1])),
+            ("dup_afi", _make_smoke_log(dup_afi=True)),
+            ("nonzero_afi", _make_smoke_log(afi_levels=(0, 2, 0))),
+        ]:
+            with self.subTest(label=label), self.assertRaises(RuntimeError):
+                bench.validate_session_log(bad_log)
+            with self.subTest(label=label + "_eval"), self.assertRaises(RuntimeError):
+                bench.evaluate(bad_log, [], [], 175, 0, False)
+
+    def test_replay_isolated_from_build_and_rejects_bad_logs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dir_a = Path(tmp) / "archive_a"
+            dir_b = Path(tmp) / "build_b"
+            dir_a.mkdir()
+            data_b = dir_b / "board_smoke_data"
+            data_b.mkdir(parents=True)
+            jobs_b, _, _ = bench.build_jobs(False, 1, data_b, False)
+            gold_bytes = jobs_b[0]["gold"].tobytes()
+            padded = gold_bytes + bytes((-len(gold_bytes)) % 4)
+            (data_b / "smoke_17x33x131_out.bin").write_bytes(padded)
+
+            log_a = dir_a / "board_smoke.log"
+            log_a.write_text(_make_smoke_log(), encoding="utf8")
+
+            with patch.object(bench, "BUILD", dir_b):
+                # 1) Missing snapshot dir under archive_a must NOT borrow build_b's snapshot
+                with patch.object(sys, "argv", ["bench", "--smoke-only", "--replay-log", str(log_a)]):
+                    with self.assertRaises(FileNotFoundError):
+                        bench.main()
+
+                # 2) Corrupted snapshot under archive_a must NOT borrow build_b's valid file
+                data_a = dir_a / "board_smoke_data"
+                data_a.mkdir()
+                (data_a / "smoke_17x33x131_out.bin").write_bytes(bytes(len(padded)))
+                with patch.object(sys, "argv", ["bench", "--smoke-only", "--replay-log", str(log_a)]):
+                    with self.assertRaises(RuntimeError):
+                        bench.main()
+
+                # 3) Truncated log and nonzero AFI queue rejected with no output JSON
+                (data_a / "smoke_17x33x131_out.bin").write_bytes(padded)
+                for bad_log in (_make_smoke_log(finished=False), _make_smoke_log(afi_levels=(0, 2, 0))):
+                    log_a.write_text(bad_log, encoding="utf8")
+                    with patch.object(sys, "argv", ["bench", "--smoke-only", "--replay-log", str(log_a)]):
+                        with self.assertRaises(RuntimeError):
+                            bench.main()
+                    self.assertFalse((dir_a / "board_smoke_replay_results.json").exists())
+
+                # 4) Valid archive_a log + snapshot succeeds and writes into archive_a only
+                log_a.write_text(_make_smoke_log(), encoding="utf8")
+                with patch.object(sys, "argv", ["bench", "--smoke-only", "--replay-log", str(log_a)]):
+                    bench.main()
+                out_a = dir_a / "board_smoke_replay_results.json"
+                self.assertTrue(out_a.is_file())
+                self.assertFalse((dir_b / "board_smoke_replay_results.json").exists())
+                res = json.loads(out_a.read_text(encoding="utf8"))
+                self.assertTrue(res["replay"])
+                self.assertEqual(res["bit_sha256"], "deadbeef")
 
     def test_smoke_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:
