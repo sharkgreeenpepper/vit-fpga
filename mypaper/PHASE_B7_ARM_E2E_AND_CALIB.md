@@ -68,11 +68,13 @@ python mypaper/sw/build_arm_runtime.py
 foreach ($id in "00000293","00002138") {
     python mypaper/board_e2e_arm_bench.py --weights $w --image "$val/n01440764/ILSVRC2012_val_$id.JPEG" --repeats 3
     if ($LASTEXITCODE -ne 0) { throw "板测失败" }
-    Copy-Item mypaper/build/b7/results.json "mypaper/build/b7/results_$id.json"
+    Copy-Item mypaper/build/b7/mail.bin "mypaper/build/b7/mail_$id.bin" -ErrorAction Stop
+    Copy-Item mypaper/build/b7/e2e.log "mypaper/build/b7/e2e_$id.log" -ErrorAction Stop
+    Copy-Item mypaper/build/b7/results.json "mypaper/build/b7/results_$id.json" -ErrorAction Stop
 }
 ```
 
-[构建脚本](sw/build_arm_runtime.py) 使用 `-mcpu=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=hard -O2 -ftree-vectorize`，产物为 `mypaper/build/b7/vit_deit_e2e.elf`。板测自动重新编译并导出适配两种路径的权重。使用 [B6 构建目录](PHASE_B6_PARALLEL_SFU_SOC_V5.md) 下的 `vit_soc_v5.bit`、`vit_soc_v5.xsa`、`ps7_init.tcl` 和 `fabric_mhz.txt`。每次运行会覆盖本地 `mail.bin`、`results.json` 与 `e2e.log`，需留存时先另存。
+[构建脚本](sw/build_arm_runtime.py) 使用 `-mcpu=cortex-a9 -mfpu=neon-vfpv3 -mfloat-abi=hard -O2 -ftree-vectorize`，产物为 `mypaper/build/b7/vit_deit_e2e.elf`。板测自动重新编译并导出适配两种路径的权重。使用 [B6 构建目录](PHASE_B6_PARALLEL_SFU_SOC_V5.md) 下的 `vit_soc_v5.bit`、`vit_soc_v5.xsa`、`ps7_init.tcl` 和 `fabric_mhz.txt`。每次运行会覆盖本地 `mail.bin`、`results.json` 与 `e2e.log`。上面的循环在下一张图开始前按图片编号备份这三个文件。重复运行同一编号时会覆盖该编号的备份。
 
 ```powershell
 # 已有独立 train 时直接指定 --calib-dir。复现实验样本时仅首次下载与筛选。

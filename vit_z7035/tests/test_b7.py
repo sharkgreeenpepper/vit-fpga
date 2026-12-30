@@ -81,7 +81,9 @@ class B7Tests(unittest.TestCase):
         ref = np.arange(1000, dtype="<f4")
         for i in range(4):
             pos = i*bench.SLOT
-            bench.STATS.pack_into(raw, pos, 1, 2, 3, 4, 10+i, 1, 2, 3+i, 4,
+            # 两份 B7 实板归档中的固定工作量，周期允许逐轮变化。
+            nbytes, elems = (39_419_268, 945_600) if i % 2 else (37_785_732, 4_158_276)
+            bench.STATS.pack_into(raw, pos, 1+i, nbytes, 3+i, elems, 10+i, 1, 2, 3+i, 4,
                                   122, 25 if i % 2 else 73, 999, 999)
             raw[pos+88:pos+4088] = ref.tobytes()
             struct.pack_into("<II", raw, pos+4088, i, i%2)
@@ -94,6 +96,12 @@ class B7Tests(unittest.TestCase):
         self.assertEqual(result["runs"][0]["vs_fp32"]["sqnr_db"], "inf")
         with self.assertRaises(ValueError):
             parse(raw[:-4])
+        for i in range(4):
+            for offset, field in ((8, "gemm_bytes"), (24, "sfu_elems")):
+                broken = raw.copy()
+                struct.pack_into("<Q", broken, i*bench.SLOT + offset, 1)
+                with self.subTest(slot=i, offset=offset), self.assertRaisesRegex(ValueError, field):
+                    parse(broken)
         for offset in (32, 72, 76, 80, 84, 88, 4088, 4092):
             broken = raw.copy()
             broken[offset] ^= 1

@@ -14,6 +14,7 @@ from PIL import Image
 import board_bench_vit_soc_v5 as b6
 from arm_reference import arm_logits
 from deit_tiny_quant import forward_deit_tiny
+from deit_tiny_spec import DEIT_TINY_GEMMS, tiled_traffic_bytes
 from export_vit_runtime import pack_deit_tiny_runtime
 from sw.build_arm_runtime import BUILD, SW, build
 
@@ -81,19 +82,40 @@ def compare(ref, logits):
                 sqnr_db=float(10 * np.log10(signal / err)) if err else "inf")
 
 
+def expected_workload(fused):
+    """按 B7 调度推导 GEMM 的 A/B 有效读字节数和独立 SFU 元素数。"""
+    gemm_bytes = 0
+    sfu_elems = (2 * 12 + 1) * 197 * 192  # 每层两次 LayerNorm，分类前再做一次
+    for op in DEIT_TINY_GEMMS:
+        # 融合 FC1 额外使用一个 K 瓦片编码偏置。
+        k = op.K + 32 if fused and op.name == "mlp_fc1" else op.K
+        a, b, _ = tiled_traffic_bytes(op.M, k, op.N, tm=64, tk=32, tn=128)
+        gemm_bytes += (a + b) * op.count_per_infer
+        if not fused and op.name in ("attn_qk", "mlp_fc1"):
+            sfu_elems += op.M * op.N * op.count_per_infer
+    return gemm_bytes, sfu_elems
+
+
 def evaluate(raw, repeats, freq, ref, quantized):
     if repeats < 1 or freq <= 0 or len(raw) != 2*repeats*SLOT or ref.shape != (1000,):
         raise ValueError("邮箱或参考结果尺寸错误")
+    workloads = (expected_workload(False), expected_workload(True))
     rows = []
     for i in range(2*repeats):
         offset = i*SLOT
         if struct.unpack_from("<II", raw, offset + SLOT-8) != (i, i % 2):
             raise ValueError("回读轮次或模式错误")
         fields = STATS.unpack_from(raw, offset)
+        gemm_cycles, gemm_bytes, sfu_cycles, sfu_elems = fields[:4]
         ticks = dict(zip(TIMES, fields[4:9]))
         gemm, sfu, pred, score = fields[9:]
-        if (gemm, sfu) != (122, 25 if i % 2 else 73) or not all(fields[:4]):
+        if (gemm, sfu) != (122, 25 if i % 2 else 73) or not gemm_cycles or not sfu_cycles:
             raise ValueError(f"调度计数错误 {fields}")
+        expected_bytes, expected_elems = workloads[i % 2]
+        if gemm_bytes != expected_bytes:
+            raise ValueError(f"邮箱槽 {i} gemm_bytes={gemm_bytes}，预期 {expected_bytes}")
+        if sfu_elems != expected_elems:
+            raise ValueError(f"邮箱槽 {i} sfu_elems={sfu_elems}，预期 {expected_elems}")
         if not all(ticks.values()) or sum(fields[5:9]) != fields[4]:
             raise ValueError("计时不完整")
         logits = np.frombuffer(raw, "<f4", 1000, offset+STATS.size)
@@ -103,8 +125,8 @@ def evaluate(raw, repeats, freq, ref, quantized):
         if expected.shape != (1000,) or not np.array_equal(logits, expected):
             raise ValueError(f"第 {i} 轮与同口径量化参考不符，最大误差 {np.max(np.abs(logits-expected))}")
         rows.append(dict(round=i//2, fused=bool(i % 2), ticks=ticks,
-                         gemm_calls=gemm, sfu_calls=sfu, gemm_cycles=fields[0],
-                         gemm_bytes=fields[1], sfu_cycles=fields[2], sfu_elems=fields[3],
+                         gemm_calls=gemm, sfu_calls=sfu, gemm_cycles=gemm_cycles,
+                         gemm_bytes=gemm_bytes, sfu_cycles=sfu_cycles, sfu_elems=sfu_elems,
                          top1=pred, score=score, logits_sha256=hashlib.sha256(logits).hexdigest(),
                          quantized_top1=int(expected.argmax()), max_abs_vs_quantized=0.0,
                          vs_fp32=compare(ref, logits)))
