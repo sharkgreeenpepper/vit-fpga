@@ -4,6 +4,14 @@
 
 ---
 
+## [2027-01-02] P2 硕士学位论文全稿初稿与 9 组高清矢量图表脚本（分支 `docs/p2-thesis-core-draft`）
+
+- 新增完整 Markdown 版硕士学位论文初稿 [THESIS_CORE_DRAFT.md](mypaper/THESIS_CORE_DRAFT.md)（v1.1），包含中英文摘要、全书第一至六章正文（整合 M1–M4、方向 A/B 及 B1–B7 全部自研实测与仿真/综合证据）、18 条 GB/T 7714 参考文献初稿与附录 A/B；严格区分软件评测、XSim 仿真、Vivado 综合/布线、无向量功耗估算与 AX7Z035B 实物板测五类口径，未用估算功耗折算实板 GOPS/W，外接 DC 12V 功率计实测与文献横评表留显式待补标注。
+- 新增自动化矢量出图脚本 `vit_z7035/plot_thesis_figures.py` 与单测 `vit_z7035/tests/test_plot_thesis_figures.py`：直接绑定 `imagenet_eval_50k.json` 与 `b7_00000293.json`/`b7_00002138.json` 等仓库原始数据，一键生成附录 A 全部 9 组高清 PDF + 300 DPI PNG 图表至 `mypaper/build/thesis_figures/`（受 `.gitignore` 隔离，零字体告警）。
+- 更新 `TODO.md` P2 进度；在 `vit_z7035` 下通过 `python -m unittest discover -s tests -v` 全套回归测试。未改 RTL/SoC，未重新运行 XSim、Vivado 综合布线或实物板测。
+
+---
+
 ## [2026-12-30] 阶段 B7  ARM 裸机整网实测与独立校准
 
 - Windows 安装 Arm GNU 12.2.1，生成 Cortex-A9 hard-float ELF。复用 B6 的 175 MHz 比特流和隔离复位流程，HP0/1/2 的 AFI 读队列均为零。

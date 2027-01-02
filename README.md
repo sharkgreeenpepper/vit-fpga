@@ -2,6 +2,8 @@
 
 本仓库为硕士毕业论文工程与实验代码库，围绕资源受限平台 **Xilinx Zynq-7035B（ALINX AX7Z035B V2.0，目标芯片 XC7Z035-2FFG676I，Vivado part: `xc7z035ffg676-2`）** 开展 **Vision Transformer（以 DeiT-Tiny, 224×224, batch=1 为主要目标模型）** 的 INT8 定点推理加速、存储带宽/延迟感知分块调度、PS/PL 异构协同系统集成与软硬件一致性验证。
 
+[硕士学位论文全稿初稿 v1.1](mypaper/THESIS_CORE_DRAFT.md)已整理完成（含中英文摘要、第一至六章正文、18 条 GB/T 7714 参考文献与附录 A/B，整合 M1–B7 全链路证据与严格口径标注）；运行 `python vit_z7035/plot_thesis_figures.py` 可一键生成附录 A 全部 9 组高清矢量实验图（PDF + 300 DPI PNG，输出至 `mypaper/build/thesis_figures/`）。
+
 [阶段 B7 实验报告](mypaper/PHASE_B7_ARM_E2E_AND_CALIB.md)记录了 AX7Z035B 的 12 层实板推理。两张真实图片各交替运行两种模式 3 轮，DDR patch 到 Top-1 的平均延迟从 **1715.33 ms** 降到 **1302.30 ms**。全部 12 轮的 logits 与各自的 Python 量化参考逐项相等。独立的 [128 张训练图校准](vit_z7035/p2_calib_train128_manifest.json)排除了与全量 val 相同的文件和解码像素，12 层移位与原序列一致。
 
 [阶段 B6 实验报告](mypaper/PHASE_B6_PARALLEL_SFU_SOC_V5.md)记录了 `vit_soc_v5` 的双 HP 读通路、8 路 Softmax 和 4 路 LayerNorm。175 MHz 全系统布线后时序违例端点为 0，AX7Z035B 两次独立烧录均通过 15 项算子 0-LSB 回归。计入写回尾部后，实板算子周期加权估计为 **7.36 FPS**，该估计不含 ARM 软件开销。
